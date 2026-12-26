@@ -2569,6 +2569,51 @@ fn native_copy_and_paste_use_the_system_clipboard_for_canvas_text() {
 }
 
 #[test]
+fn native_paste_inserts_text_copied_in_another_mac_app_at_a_caret() {
+    // Text copied in another app, pasted from the Mac menu bar at a caret in a DesignCraft canvas
+    // text frame, even while the session still holds an object copy from here (#1517).
+    let ctx = crate::test_window::context();
+    let (clip, services) = crate::test_clipboard::fake_clipboard(Some("From TextEdit"), None);
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), services);
+    app.native_menu = true;
+    app.session.execute("file.new", &json!({})).unwrap();
+    native_frame(&mut app, &ctx, vec![], None);
+    native_frame(&mut app, &ctx, vec![], None);
+    let graphic = app.session.execute("frame.create", &json!({"rect": [36, 36, 200, 200]})).unwrap()["id"].clone();
+    app.session.execute("selection.set", &json!({"ids": [graphic]})).unwrap();
+    native_frame(&mut app, &ctx, vec![], Some("edit.copy"));
+    app.finish_copy();
+    crate::test_clipboard::copy_elsewhere(&clip, Some("From TextEdit"), None);
+
+    let frame = app.session.execute("frame.create", &json!({"rect": [300, 36, 500, 200], "content": "text", "text": "Hello"})).unwrap();
+    let story = designcraft_doc::StoryId(frame["story"].as_u64().unwrap());
+    app.select_tool("type");
+    app.run("text.select", json!({"story": story.0, "anchor": 5, "focus": 5})).unwrap();
+    for _ in 0..3 {
+        native_frame(&mut app, &ctx, vec![], None);
+    }
+    assert!(app.session.wants_text());
+
+    let out = native_frame(&mut app, &ctx, vec![], Some("edit.paste"));
+    assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::RequestPaste));
+    let pasted = clip.borrow().text.clone().expect("the other app's text on the clipboard");
+    assert_eq!(pasted, "From TextEdit");
+    native_frame(&mut app, &ctx, vec![egui::Event::Paste(pasted)], None);
+    {
+        let st = app.session.active().unwrap();
+        let story = st.doc.story(story).unwrap();
+        assert_eq!(story.text, "HelloFrom TextEdit");
+        assert!(story.objects.is_empty(), "no stale object copy anchored: {:?}", story.text);
+    }
+
+    // Without an egui paste event the command reads the system clipboard's text itself.
+    app.run("text.select", json!({"story": story.0, "anchor": 0, "focus": 5})).unwrap();
+    native_frame(&mut app, &ctx, vec![], None);
+    native_frame(&mut app, &ctx, vec![], Some("edit.pasteWithoutFormatting"));
+    assert_eq!(app.session.active().unwrap().doc.story(story).unwrap().text, "From TextEditFrom TextEdit");
+}
+
+#[test]
 fn native_undo_and_redo_act_on_the_focused_field() {
     let ctx = crate::test_window::context();
     let mut app = app_with_focused_field(&ctx, "");
