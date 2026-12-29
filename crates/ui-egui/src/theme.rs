@@ -1,7 +1,9 @@
 //! DesignCraft's interface colours (a view over the resolved suite theme, see [`crate::appearance`]), fonts and
 //! egui style.
 
-use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
 use serde::{Deserialize, Serialize};
@@ -204,7 +206,7 @@ pub fn system_fonts_ready() -> bool {
     if !cfg!(test) {
         read_ui_fonts(designcraft_fonts::CRAFT_FONTS);
     }
-    cfg!(test) || SYSTEM_FACES.get().is_some()
+    cfg!(test) || cached_system_faces().is_some()
 }
 
 /// An installed font the UI falls back to for a script the built-in faces lack.
@@ -272,7 +274,7 @@ const SYSTEM_UI_FONTS: &[(&str, char, &[&str])] = &[
     ("Arab", '\u{0645}', &["Geeza Pro", "Al Bayan", "Segoe UI", "Tahoma", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans"]),
     ("Hebr", 'א', &["Arial Hebrew", "Segoe UI", "Noto Sans Hebrew", "DejaVu Sans"]),
     ("Armn", 'Ա', &["Mshtakan", "Segoe UI", "Sylfaen", "Noto Sans Armenian", "DejaVu Sans"]),
-    ("Geor", 'ა', &["Segoe UI", "Sylfaen", "Noto Sans Georgian", "DejaVu Sans"]),
+    ("Geor", 'ა', &["Helvetica Neue", "Helvetica", "Segoe UI", "Sylfaen", "Arial Unicode MS", "Noto Sans Georgian", "DejaVu Sans"]),
     ("Ethi", 'አ', &["Kefa", "Ebrima", "Nyala", "Noto Sans Ethiopic", "Abyssinica SIL"]),
 ];
 
@@ -302,37 +304,99 @@ fn system_ui_fonts(craft: &'static [designcraft_fonts::CraftFont]) -> Option<Vec
         let _ = db.load_system_fonts();
         return Some(installed_ui_fonts(db, craft));
     }
-    if let Some(faces) = SYSTEM_FACES.get() {
-        return Some(faces.clone());
+    if let Some(faces) = cached_system_faces() {
+        return Some(faces);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    read_ui_fonts(craft);
+    {
+        read_ui_fonts(craft);
+        cached_system_faces()
+    }
     #[cfg(target_arch = "wasm32")]
     {
         // The web has no threads, and only its few bundled fonts.
-        let _ = SYSTEM_FACES.set(installed_ui_fonts(db, craft));
+        let faces = installed_ui_fonts(db, craft);
+        store_system_faces(faces.clone());
+        Some(faces)
     }
-    SYSTEM_FACES.get().cloned()
 }
 
-/// The installed fallback faces, once read.
-static SYSTEM_FACES: std::sync::OnceLock<Vec<SystemFont>> = std::sync::OnceLock::new();
+/// The installed fallback faces, read once and read again after a font reload
+/// ([`invalidate_installed_ui_fonts`]).
+static SYSTEM_FACES: RwLock<Option<Vec<SystemFont>>> = RwLock::new(None);
+
+/// Whether a thread is reading the installed fallback faces (the web has no threads).
+#[cfg(not(target_arch = "wasm32"))]
+static SYSTEM_READING: AtomicBool = AtomicBool::new(false);
+
+/// Bumped by [`invalidate_installed_ui_fonts`] so a read that started before the invalidation
+/// does not store faces computed from the old font catalog.
+#[cfg(not(target_arch = "wasm32"))]
+static SYSTEM_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn cached_system_faces() -> Option<Vec<SystemFont>> {
+    SYSTEM_FACES.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_system_faces(faces: Vec<SystemFont>) {
+    *SYSTEM_FACES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(faces);
+}
+
+/// Store `faces` unless the cache was invalidated since `generation` was read. The generation
+/// check and the store share the write lock with [`invalidate_installed_ui_fonts`].
+#[cfg(not(target_arch = "wasm32"))]
+fn store_system_faces_if_current(faces: Vec<SystemFont>, generation: u64) {
+    let mut cache = SYSTEM_FACES.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SYSTEM_GENERATION.load(Ordering::Acquire) == generation {
+        *cache = Some(faces);
+    }
+}
+
+/// Clear the cached installed interface fallback faces so the next read picks up fonts that
+/// changed (an automatic reload or `font.reload`). A read already running will not store its
+/// result (the generation moves); the reading flag is left to that read to clear.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn invalidate_installed_ui_fonts() {
+    // Bump the generation before clearing: a store holding the write lock either finishes before
+    // the clear or sees the new generation and skips.
+    SYSTEM_GENERATION.fetch_add(1, Ordering::AcqRel);
+    *SYSTEM_FACES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Clears `SYSTEM_READING` when a read ends, even if it panics.
+#[cfg(not(target_arch = "wasm32"))]
+struct ReadingGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReadingGuard {
+    fn drop(&mut self) {
+        SYSTEM_READING.store(false, Ordering::Release);
+    }
+}
 
 /// Read the installed faces on their own thread: the first frame draws with the built-in faces
 /// meanwhile, and the app's existing retry installs them once [`system_fonts_ready`] says so.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_ui_fonts(craft: &'static [designcraft_fonts::CraftFont]) {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let read = move || installed_ui_fonts(designcraft_fonts::FontDb::global(), craft);
-        if let Err(e) = std::thread::Builder::new().name("ui-fonts".into()).spawn(move || {
-            let _ = SYSTEM_FACES.set(read());
-        }) {
-            // No thread to spare: read them here.
-            log::warn!("reading the installed interface fonts here: {e}");
-            let _ = SYSTEM_FACES.set(read());
-        }
-    });
+    if cached_system_faces().is_some() {
+        return;
+    }
+    if SYSTEM_READING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let generation = SYSTEM_GENERATION.load(Ordering::Acquire);
+    if let Err(e) = std::thread::Builder::new().name("ui-fonts".into()).spawn(move || {
+        let _reading = ReadingGuard;
+        let faces = installed_ui_fonts(designcraft_fonts::FontDb::global(), craft);
+        store_system_faces_if_current(faces, generation);
+    }) {
+        // No thread to spare: read them here.
+        log::warn!("reading the installed interface fonts here: {e}");
+        let _reading = ReadingGuard;
+        let faces = installed_ui_fonts(designcraft_fonts::FontDb::global(), craft);
+        store_system_faces_if_current(faces, generation);
+    }
 }
 
 /// The faces of [`SYSTEM_UI_FONTS`] that `db` has, for the scripts `craft` doesn't cover.
@@ -876,6 +940,32 @@ mod japanese_font_tests {
             for ch in ['த', 'क', 'ก'] {
                 assert!(fonts.has_glyph(&font, ch), "missing {ch}");
             }
+        });
+    }
+
+    /// Georgian text gets glyphs from an installed macOS face, found by family and checked for
+    /// coverage. Synthetic font in a folder of its own stands in for the machine's.
+    #[test]
+    fn installed_georgian_face_gives_georgian_glyphs() {
+        let dir = std::env::temp_dir().join(format!("dc-ui-georgian-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let family = "Helvetica Neue";
+        std::fs::write(dir.join("font.ttf"), designcraft_fonts::testing::font_with(family, &['ა']).unwrap()).unwrap();
+        let db = designcraft_fonts::FontDb::with_font_dirs(vec![dir.clone()]);
+        let system = super::installed_ui_fonts(&db, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let picked: Vec<(&str, &str)> = system.iter().map(|f| (f.script, f.family.as_str())).collect();
+        assert_eq!(picked, [("Geor", family)]);
+
+        let mut defs = super::font_definitions(&[], "en");
+        super::add_system_fallbacks(&mut defs, &system, "en");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        ctx.fonts_mut(|fonts| {
+            let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+            assert!(fonts.has_glyph(&font, 'ა'), "missing ა");
         });
     }
 

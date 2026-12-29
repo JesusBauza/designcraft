@@ -45,6 +45,9 @@ pub(super) const PASTES: &[&str] =
 const OBJECT_FLAVOURS: &[&str] = &[PRIVATE_MIME, OBJECTS_MIME];
 /// Another application's formatted copy as HTML (a spreadsheet's or word processor's table).
 const HTML_FLAVOUR: &[&str] = &["text/html"];
+/// Another application's formatted text as RTF (craft-platform's built-in `text/rtf` flavour,
+/// macOS `public.rtf`).
+const RTF_FLAVOUR: &[&str] = &["text/rtf"];
 const BITMAP_SIZE_ERROR: &str = "The clipboard bitmap exceeds the paste size limit.";
 
 pub(crate) struct BitmapSizeStatus {
@@ -67,6 +70,14 @@ impl BitmapSizeStatus {
         }
         Some(translated.replace("{width}", &width.to_string()).replace("{height}", &height.to_string()))
     }
+}
+
+/// Whether `bytes` starts with an RTF document (`{\rtf`), after an optional UTF-8 BOM and
+/// whitespace.
+fn is_rtf(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    bytes.get(start..).is_some_and(|rest| rest.starts_with(b"{\\rtf"))
 }
 
 /// Text that is only the address of a file or a web page: what a browser puts beside a copied
@@ -96,8 +107,10 @@ impl DesignApp {
     /// is not read beside it. With cells selected, Paste and Paste in Place read no objects from
     /// the clipboard, only its text, which fills them. At a caret outside table cells, Paste of
     /// tab-separated text also takes the HTML beside it: another application's table, which the
-    /// engine pastes as a table. A copy the session holds that this clipboard doesn't is left out
-    /// of the command ([`Self::set_aside_copies_not_held`]).
+    /// engine pastes as a table. At a caret outside table cells, Paste and Paste in Place also take
+    /// another application's RTF beside the text, which the engine pastes with its formatting. A
+    /// copy the session holds that this clipboard doesn't is left out of the command
+    /// ([`Self::set_aside_copies_not_held`]).
     pub(super) fn with_system_clipboard(&mut self, id: &str, mut params: Value) -> Pasted {
         // Change to's clipboard codes (^c ^C ~c ~C) insert the system clipboard's text.
         if id == "find.change" {
@@ -222,6 +235,21 @@ impl DesignApp {
         {
             o.insert("html".into(), Value::String(String::from_utf8_lossy(&html).into_owned()));
         }
+        // Another application's formatted text: RTF beside the text, pasted at a caret outside cells.
+        if matches!(id, "edit.paste" | "edit.pasteInPlace")
+            && typing
+            && !in_cell
+            && !own_text
+            && !text_only
+            && params.get("plainText").and_then(Value::as_bool) != Some(true)
+            && params.get("rtf").is_none()
+            && let Some((_, rtf)) = self.services.clipboard_objects.as_mut().and_then(|read| read(RTF_FLAVOUR, left()))
+            && is_rtf(&rtf)
+            && let Some(o) = params.as_object_mut()
+        {
+            // craft-platform hands the RTF over as UTF-8 text; lossy only guards stray bytes.
+            o.insert("rtf".into(), Value::String(String::from_utf8_lossy(&rtf).into_owned()));
+        }
         // Web: the text is still what the last object copy wrote, so Paste pastes those objects.
         // With cells selected the text fills them instead.
         #[cfg(target_arch = "wasm32")]
@@ -257,12 +285,14 @@ impl DesignApp {
             self.text_paste_view(&mut params);
         }
         let has_text = params.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+        let has_rtf = params.get("rtf").and_then(Value::as_str).is_some_and(|rtf| !rtf.is_empty());
         let elsewhere_copy = self.clipboard_is_elsewhere();
         let different_caret_copy = id == "edit.pasteInPlace" && caret_paste && self.services.clipboard_own.is_some() && !own_text;
-        if !has_text && (elsewhere_copy || different_caret_copy) {
+        if !has_text && !has_rtf && (elsewhere_copy || different_caret_copy) {
             return Pasted::Nothing;
         }
         if has_text
+            && !has_rtf
             && different_caret_copy
             && let Some(object) = params.as_object_mut()
         {
@@ -1533,6 +1563,7 @@ mod tests {
                     super::PRIVATE_MIME => c.private.clone(),
                     super::OBJECTS_MIME => c.objects.clone(),
                     "text/html" => Some(html.clone().into_bytes()),
+                    "text/rtf" => c.rtf.clone(),
                     _ => None,
                 };
                 held.map(|bytes| (mime.to_string(), bytes))
@@ -1586,6 +1617,173 @@ mod tests {
             let tables = app.session.active().unwrap().doc.story(target).unwrap().tables.len();
             assert_eq!(tables > 0, formatted, "{paste_from}");
         }
+    }
+
+    const RTF_FORMATTED: &str = r"{\rtf1\ansi\fs32 {\b Bold} {\i Italic}}";
+
+    /// A text frame at `text` with the Type tool's caret at its start.
+    fn caret_target(app: &mut DesignApp, text: &str) -> designcraft_doc::StoryId {
+        let target = app.session.execute("frame.create", &json!({"rect": [72, 600, 400, 700], "content": "text", "text": text})).unwrap();
+        let target = designcraft_doc::StoryId(target["story"].as_u64().unwrap());
+        app.session.execute("tool.select", &json!({"tool": "type"})).unwrap();
+        app.session.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+        target
+    }
+
+    /// Another app copies `text` (when some) and `rtf`.
+    fn copy_formatted_elsewhere(clip: &FakeClipboard, text: Option<&str>, rtf: &str) {
+        crate::test_clipboard::copy_elsewhere(clip, text, None);
+        clip.borrow_mut().rtf = Some(rtf.as_bytes().to_vec());
+    }
+
+    #[test]
+    fn paste_keeps_another_app_s_rtf_formatting_at_a_caret() {
+        for id in ["edit.paste", "edit.pasteInPlace"] {
+            let (mut app, clip) = app_over(None);
+            copy_formatted_elsewhere(&clip, Some("Bold Italic"), RTF_FORMATTED);
+            let target = caret_target(&mut app, "target");
+            app.run(id, json!({})).unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            let st = doc.story(target).unwrap();
+            assert_eq!(st.text, "Bold Italictarget", "{id}");
+            let bold = st.text.find("Bold").unwrap() + 1;
+            let italic = st.text.find("Italic").unwrap() + 1;
+            assert_eq!(st.char_format_at(bold).over.font_style.as_deref(), Some("Bold"), "{id}");
+            assert_eq!(st.char_format_at(italic).over.font_style.as_deref(), Some("Italic"), "{id}");
+            assert!(st.char_format_at(bold).over.size.is_some_and(|size| size > 12.0), "{id}: the RTF size");
+            doc.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_rtf_beside_plain_text_pastes_text_with_a_warning() {
+        let (mut app, clip) = app_over(None);
+        copy_formatted_elsewhere(&clip, Some("plain"), r"{\rtf1{\*\bogus x}}");
+        let target = caret_target(&mut app, "target");
+        let r = app.run("edit.paste", json!({})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let st = doc.story(target).unwrap();
+        assert_eq!(st.text, "plaintarget");
+        assert_eq!(st.char_format_at(0).over.font_style, None);
+        assert!(r["warnings"].to_string().contains("could not be read"), "{r}");
+        assert!(app.ui.status_announce.as_deref().is_some_and(|said| said.contains("could not be read")), "{:?}", app.ui.status_announce);
+    }
+
+    #[test]
+    fn clipboard_text_only_does_not_read_rtf() {
+        let (mut app, clip) = app_over(None);
+        app.session.execute("prefs.set", &json!({"clipboardPaste": "textOnly"})).unwrap();
+        copy_formatted_elsewhere(&clip, Some("Bold Italic"), RTF_FORMATTED);
+        let target = caret_target(&mut app, "target");
+        let reads = record_reads(&mut app, &clip, "");
+        app.run("edit.paste", json!({})).unwrap();
+        assert!(reads.borrow().iter().all(|&mime| mime != "text/rtf"), "RTF is not read: {:?}", reads.borrow());
+        let doc = app.session.active().unwrap().doc.clone();
+        let st = doc.story(target).unwrap();
+        assert_eq!(st.text, "Bold Italictarget");
+        assert_eq!(st.char_format_at(0).over.font_style, None, "text only pastes plain text");
+    }
+
+    #[test]
+    fn rtf_only_clipboard_pastes_formatted_text_at_a_caret() {
+        for id in ["edit.paste", "edit.pasteInPlace"] {
+            let (mut app, clip) = app_over(None);
+            copy_formatted_elsewhere(&clip, None, RTF_FORMATTED);
+            let target = caret_target(&mut app, "target");
+            app.run(id, json!({})).unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            let st = doc.story(target).unwrap();
+            assert_eq!(st.text, "Bold Italictarget", "{id}");
+            let bold = st.text.find("Bold").unwrap() + 1;
+            let italic = st.text.find("Italic").unwrap() + 1;
+            assert_eq!(st.char_format_at(bold).over.font_style.as_deref(), Some("Bold"), "{id}");
+            assert_eq!(st.char_format_at(italic).over.font_style.as_deref(), Some("Italic"), "{id}");
+            doc.check().unwrap();
+        }
+    }
+
+    /// Paste in Place with explicit text and RTF keeps the caller's RTF formatting, not plain text,
+    /// both as the person runs it and through the control channel/scripts/MCP.
+    #[test]
+    fn paste_in_place_with_explicit_rtf_keeps_its_formatting() {
+        for control in [false, true] {
+            let (mut app, _clip) = app_over(None);
+            let target = caret_target(&mut app, "target");
+            run_by(&mut app, control, "edit.pasteInPlace", json!({"text": "Bold Italic", "rtf": RTF_FORMATTED})).unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            let st = doc.story(target).unwrap();
+            assert_eq!(st.text, "Bold Italictarget", "control: {control}");
+            let bold = st.text.find("Bold").unwrap() + 1;
+            let italic = st.text.find("Italic").unwrap() + 1;
+            assert_eq!(st.char_format_at(bold).over.font_style.as_deref(), Some("Bold"), "control: {control}");
+            assert_eq!(st.char_format_at(italic).over.font_style.as_deref(), Some("Italic"), "control: {control}");
+            doc.check().unwrap();
+        }
+    }
+
+    /// Paste with explicit text and RTF keeps the caller's RTF formatting, as the person runs it
+    /// and through the control channel/scripts/MCP.
+    #[test]
+    fn paste_with_explicit_rtf_keeps_its_formatting() {
+        for control in [false, true] {
+            let (mut app, _clip) = app_over(None);
+            let target = caret_target(&mut app, "target");
+            run_by(&mut app, control, "edit.paste", json!({"text": "Bold Italic", "rtf": RTF_FORMATTED})).unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            let st = doc.story(target).unwrap();
+            assert_eq!(st.text, "Bold Italictarget", "control: {control}");
+            let bold = st.text.find("Bold").unwrap() + 1;
+            let italic = st.text.find("Italic").unwrap() + 1;
+            assert_eq!(st.char_format_at(bold).over.font_style.as_deref(), Some("Bold"), "control: {control}");
+            assert_eq!(st.char_format_at(italic).over.font_style.as_deref(), Some("Italic"), "control: {control}");
+            doc.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn plain_text_paste_ignores_explicit_rtf() {
+        let (mut app, _clip) = app_over(None);
+        let target = caret_target(&mut app, "target");
+        let r = app.run("edit.paste", json!({"text": "Bold Italic", "plainText": true, "rtf": RTF_FORMATTED})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let st = doc.story(target).unwrap();
+        assert_eq!(st.text, "Bold Italictarget");
+        assert_eq!(st.char_format_at(1).over.font_style, None, "plainText uses the destination format");
+        assert!(r.get("warnings").is_none(), "{r}");
+    }
+
+    #[test]
+    fn invalid_explicit_rtf_falls_back_to_plain_text_with_a_warning() {
+        let (mut app, _clip) = app_over(None);
+        let target = caret_target(&mut app, "target");
+        let r = app.run("edit.paste", json!({"text": "plain", "rtf": "not rtf"})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let st = doc.story(target).unwrap();
+        assert_eq!(st.text, "plaintarget");
+        assert_eq!(st.char_format_at(0).over.font_style, None);
+        assert!(r["warnings"].to_string().contains("could not be read"), "{r}");
+        assert!(app.ui.status_announce.as_deref().is_some_and(|said| said.contains("could not be read")), "{:?}", app.ui.status_announce);
+    }
+
+    /// A caret in a table cell does not read `text/rtf`; the cell gets the plain text.
+    #[test]
+    fn paste_in_a_cell_caret_does_not_read_rtf() {
+        let (mut app, clip) = app_over(None);
+        copy_formatted_elsewhere(&clip, Some("Bold Italic"), RTF_FORMATTED);
+        let frame = app.session.execute("frame.create", &json!({"rect": [72, 600, 400, 700], "content": "text", "text": "Target"})).unwrap();
+        let story = designcraft_doc::StoryId(frame["story"].as_u64().unwrap());
+        app.session.execute("tool.select", &json!({"tool": "type"})).unwrap();
+        app.session.execute("text.select", &json!({"story": story.0, "anchor": 6, "focus": 6})).unwrap();
+        let table = app.session.execute("table.insert", &json!({"rows": 1, "cols": 1})).unwrap()["table"].as_u64().unwrap();
+        assert!(app.session.active().unwrap().selection.text.is_some_and(|t| t.is_caret() && t.cell.is_some()), "a caret in the first cell");
+        let reads = record_reads(&mut app, &clip, "");
+        app.run("edit.paste", json!({})).unwrap();
+        assert!(reads.borrow().iter().all(|&mime| mime != "text/rtf"), "RTF is not read in a cell: {:?}", reads.borrow());
+        let t = app.session.active().unwrap().doc.story(story).unwrap().tables[&table].clone();
+        let cell = t.cell(0, 0).unwrap().text.clone();
+        assert!(cell.text.contains("Bold Italic"), "{:?}", cell.text);
+        let at = cell.text.find("Bold").unwrap() + 1;
+        assert_eq!(cell.char_format_at(at).over.font_style, None, "the cell pastes plain text");
     }
 
     /// Change to's `^c` doesn't insert a text copy made here once another application has replaced it

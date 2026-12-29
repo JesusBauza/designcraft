@@ -727,6 +727,7 @@ fn main() -> std::process::ExitCode {
                 let recovered = session.execute("file.recovery.open", &serde_json::json!({})).ok();
                 let opener_failures = OpenerFailures::default();
                 let mut app = DesignApp::new(session, services(&cc.egui_ctx, &opener_failures));
+                designcraft_ui_egui::start_font_watch(cc.egui_ctx.clone());
                 // The window's frame, which the framework's title bar follows: set once, before the runtime is installed.
                 app.integrated_titlebar = cfg!(target_os = "macos");
                 app.custom_titlebar = cfg!(target_os = "windows");

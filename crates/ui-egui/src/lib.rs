@@ -78,6 +78,7 @@ pub use prefs::sync::PrefsSync;
 
 mod app;
 mod clock;
+mod font_watch;
 mod framework_host;
 #[cfg(test)]
 mod framework_keys_tests;
@@ -102,6 +103,7 @@ mod state;
 use app::browser_import_tests;
 pub use app::opens_as_document;
 pub use clock::now_ms;
+pub use font_watch::start_font_watch;
 pub use key_names::{drop_key_name_text, is_key_name};
 pub use services::{
     CLIPBOARD_WAIT, ClipboardFn, ClipboardImage, ClipboardImageFn, ClipboardObjectsFn, ClipboardOwnFn, ClipboardSvgFn, ClipboardWriteFn, DownloadFn,
@@ -265,6 +267,9 @@ pub struct DesignApp {
     pub split: bool,
     /// Window › Arrange › New Window: the second view in its own window (pane 1).
     pub second_window: bool,
+    /// The uid of the document hosted by the second window as its own document window
+    /// (`window.detachDocument`); `None` when the second window is not a detached document.
+    pub detached: Option<u64>,
     /// Where that window opened: worked out when it opens and kept while it is open, so a later pass never moves it.
     pub(crate) second_window_place: app::SecondWindowPlace,
     /// The current pane (0 or 1): views, cache and rect refer to it.
@@ -356,6 +361,11 @@ pub struct DesignApp {
     /// The suite's theme selection and the look it resolves to.
     pub appearance: appearance::Appearance,
     fonts_ready: bool,
+    /// The font reload epoch (automatic watcher, explicit `font.reload`, or a nested engine
+    /// reload) this app has composed for.
+    fonts_reload_epoch: u64,
+    /// The session's font reload generation this app last refreshed its UI caches for.
+    fonts_session_generation: u64,
     /// Files the operating system asked to open (macOS Finder, Dock, Open With), opened once the
     /// window is ready; see [`DesignApp::open_documents_later`].
     os_documents: Vec<String>,

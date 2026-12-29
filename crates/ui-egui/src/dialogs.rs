@@ -5543,6 +5543,9 @@ fn confirm_part5(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
             if discard {
                 return close(app);
             }
+            if app.detached == uid {
+                app.run("window.attachDocument", json!({}))?;
+            }
             app.run("file.activate", json!({"index": i}))?;
             crate::menus::save_then(app, close)
         }

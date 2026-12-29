@@ -380,6 +380,145 @@ fn a_note_reference_cut_on_its_own_pastes_back_with_its_note() {
     }
 }
 
+const RTF_FORMATTED: &str = r"{\rtf1\ansi\fs32 {\b Bold} {\i Italic}}";
+
+/// Another application's RTF at a caret outside table cells pastes with its character formatting,
+/// for Paste and Paste in Place.
+#[test]
+fn rtf_pasted_at_a_caret_keeps_its_formatting() {
+    for id in ["edit.paste", "edit.pasteInPlace"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 1})).unwrap();
+        let target = frame(&mut s, "target");
+        s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+        s.execute(id, &json!({"text": "Bold Italic", "rtf": RTF_FORMATTED})).unwrap();
+        let story = s.doc().unwrap().doc.story(target).unwrap().clone();
+        assert_eq!(story.text, "Bold Italictarget", "{id}");
+        let bold = story.text.find("Bold").unwrap() + 1;
+        let italic = story.text.find("Italic").unwrap() + 1;
+        assert_eq!(story.char_format_at(bold).over.font_style.as_deref(), Some("Bold"), "{id}");
+        assert_eq!(story.char_format_at(italic).over.font_style.as_deref(), Some("Italic"), "{id}");
+        assert!(story.char_format_at(bold).over.size.is_some_and(|size| size > 12.0), "{id}: the RTF size");
+        s.doc().unwrap().doc.check().unwrap();
+    }
+}
+
+/// RTF that can't be read or holds no text falls back to the plain text with a warning.
+#[test]
+fn unreadable_or_empty_rtf_pastes_text_with_a_warning() {
+    for (rtf, reason) in [("not rtf", "not an RTF file"), (r"{\rtf1}", "the RTF holds no text")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 1})).unwrap();
+        let target = frame(&mut s, "target");
+        s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+        let r = s.execute("edit.paste", &json!({"text": "plain", "rtf": rtf})).unwrap();
+        let story = s.doc().unwrap().doc.story(target).unwrap().clone();
+        assert_eq!(story.text, "plaintarget", "{rtf}");
+        assert_eq!(story.char_format_at(0).over.font_style, None, "{rtf}");
+        let warnings = r["warnings"].to_string();
+        assert!(warnings.contains("could not be read") && warnings.contains("pasted as text"), "{rtf}: {warnings}");
+        assert!(warnings.contains(reason), "{rtf}: {warnings}");
+    }
+}
+
+/// Without plain text to fall back to, an RTF that can't be read or holds no text reports a
+/// refusal with the reason, never "pasted as text".
+#[test]
+fn rtf_without_plain_text_that_cannot_be_read_reports_the_warning() {
+    for (rtf, reason) in [("not rtf", "the copied formatting could not be read (not an RTF file)"), (r"{\rtf1}", "the RTF holds no text")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 1})).unwrap();
+        let target = frame(&mut s, "target");
+        s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+        let err = s.execute("edit.paste", &json!({"rtf": rtf})).unwrap_err().to_string();
+        assert!(err.contains("the clipboard holds no text"), "{rtf}: {err}");
+        assert!(err.contains(reason), "{rtf}: {err}");
+        assert!(!err.contains("pasted as text"), "{rtf}: {err}");
+        assert_eq!(s.doc().unwrap().doc.story(target).unwrap().text, "target", "{rtf}: nothing pasted");
+    }
+}
+
+/// HTML without a table and no plain text is a plain refusal: its link warning is not the error.
+#[test]
+fn html_without_a_table_or_plain_text_refuses_without_its_link_warning() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1})).unwrap();
+    let target = frame(&mut s, "target");
+    s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+    let html = r##"<p>see <a href="#s">below</a></p>"##;
+    let err = s.execute("edit.paste", &json!({"html": html})).unwrap_err().to_string();
+    assert!(err.contains("the clipboard holds no text"), "{err}");
+    assert!(!err.contains("addresses were not imported"), "{err}");
+    assert!(!err.contains("pasted as text"), "{err}");
+    assert_eq!(s.doc().unwrap().doc.story(target).unwrap().text, "target", "nothing pasted");
+}
+
+/// `edit.pasteInPlace` with RTF and no insertion point is refused as clear as text is.
+#[test]
+fn paste_in_place_rtf_requires_a_text_insertion_point() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1})).unwrap();
+    let err = s.execute("edit.pasteInPlace", &json!({"rtf": RTF_FORMATTED})).unwrap_err().to_string();
+    assert!(err.contains("requires a text insertion point"), "{err}");
+}
+
+/// An HTML table beside RTF takes precedence, as the command's specs say.
+#[test]
+fn html_table_takes_precedence_over_rtf_beside_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1})).unwrap();
+    let target = frame(&mut s, "target");
+    s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+    let html = "<table><tr><td>a</td><td>b</td></tr></table>";
+    s.execute("edit.paste", &json!({"text": "a\tb", "html": html, "rtf": RTF_FORMATTED})).unwrap();
+    let story = s.doc().unwrap().doc.story(target).unwrap().clone();
+    let t = story.tables.values().next().expect("the HTML table pastes");
+    assert_eq!((t.cell(0, 0).unwrap().text.text.as_str(), t.cell(0, 1).unwrap().text.text.as_str()), ("a", "b"));
+    assert!(!story.text.contains("Bold Italic"), "{:?}", story.text);
+}
+
+/// `plainText` and Clipboard Handling set to text only ignore RTF.
+#[test]
+fn plain_or_text_only_paste_ignores_rtf() {
+    for (plain_text, paste_from) in [(true, "formatted"), (false, "textOnly")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 1})).unwrap();
+        s.execute("prefs.set", &json!({"clipboardPaste": paste_from})).unwrap();
+        let target = frame(&mut s, "target");
+        s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+        let mut params = json!({"text": "Bold Italic", "rtf": RTF_FORMATTED});
+        if plain_text {
+            params["plainText"] = json!(true);
+        }
+        let r = s.execute("edit.paste", &params).unwrap();
+        let story = s.doc().unwrap().doc.story(target).unwrap().clone();
+        assert_eq!(story.text, "Bold Italictarget", "plainText {plain_text}, {paste_from}");
+        assert_eq!(story.char_format_at(0).over.font_style, None, "plainText {plain_text}, {paste_from}");
+        assert!(r.get("warnings").is_none(), "plainText {plain_text}, {paste_from}: {r}");
+    }
+}
+
+/// Formatted text copied here keeps its own formatting over an RTF flavour supplied beside it.
+#[test]
+fn copied_text_formatting_wins_over_rtf_from_another_app() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1})).unwrap();
+    let source = frame(&mut s, "Copied");
+    s.execute("text.select", &json!({"story": source.0, "anchor": 0, "focus": 6})).unwrap();
+    s.execute("type.bold", &json!({})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let target = frame(&mut s, "target");
+    s.execute("text.select", &json!({"story": target.0, "anchor": 0, "focus": 0})).unwrap();
+    let rtf = r"{\rtf1\ansi\fs32 {\i\ul Copied}}";
+    s.execute("edit.paste", &json!({"text": "Copied", "rtf": rtf})).unwrap();
+    let story = s.doc().unwrap().doc.story(target).unwrap().clone();
+    assert_eq!(story.text, "Copiedtarget");
+    let fmt = story.char_format_at(0).over.clone();
+    assert_eq!(fmt.font_style.as_deref(), Some("Bold"), "the copy made here");
+    assert_ne!(fmt.underline, Some(true), "not the RTF's underline");
+    assert!(fmt.size != Some(16.0), "not the RTF's size: {fmt:?}");
+}
+
 /// A copied note reference puts U+FFFC on the system clipboard as its stand-in, since it has no
 /// plain text. Paste Without Formatting has nothing to insert: the stand-in is not text (#4146).
 #[test]

@@ -180,9 +180,15 @@ fn service_dirs() -> (PathBuf, PathBuf) {
 
 /// The platform's list: a font service's file without an extension (twice, as for each face of a
 /// collection), a font folder's file by another path, a file gone since and a folder.
-fn service_files() -> Vec<PathBuf> {
+fn service_files() -> Option<Vec<PathBuf>> {
     let (service, folder) = service_dirs();
-    vec![service.join(".r/.12345"), folder.join("Sub/../Sysfont-Regular.ttf"), service.join(".r/.12345"), service.join("gone.otf"), service.clone()]
+    Some(vec![
+        service.join(".r/.12345"),
+        folder.join("Sub/../Sysfont-Regular.ttf"),
+        service.join(".r/.12345"),
+        service.join("gone.otf"),
+        service.clone(),
+    ])
 }
 
 #[test]
@@ -194,8 +200,15 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged_once() {
     std::fs::create_dir_all(service.join(".r")).unwrap();
     std::fs::write(service.join(".r/.12345"), renamed("SourceSans3-It.ttf")).unwrap();
     let db = FontDb { font_files: service_files, ..FontDb::with_font_dirs(vec![dir]) };
-    assert_eq!(db.styles(FAMILY), ["Regular", "Bold", "Italic"]);
+    // On macOS the non-empty complete list filters the menus: Bold isn't listed, so only the
+    // visible styles show (Bold is still cataloged and resolves).
+    #[cfg(target_os = "macos")]
+    let expected_styles = ["Regular", "Italic"];
+    #[cfg(not(target_os = "macos"))]
+    let expected_styles = ["Regular", "Bold", "Italic"];
+    assert_eq!(db.styles(FAMILY), expected_styles);
     assert_eq!(db.load_system_fonts(), 3, "the font folder's Regular listed again isn't cataloged twice");
+    assert_eq!(db.face(FAMILY, "Bold").style, "Bold");
     let italic = db.face(FAMILY, "Italic");
     assert_eq!(italic.style, "Italic");
     assert_eq!(italic.source.path(), Some(service.join(".r/.12345").as_path()));
@@ -548,6 +561,105 @@ fn a_flatpak_reads_the_hosts_font_store() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The platform's font list, for [`reloading_lets_go_of_fonts_the_platform_no_longer_lists`] only:
+/// tests run in parallel, so another test using it would race.
+static LISTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn listed() -> Option<Vec<PathBuf>> {
+    Some(LISTED.lock().unwrap().clone())
+}
+
+/// A font service lists a font outside the font folders at first; when it deactivates the font
+/// the file stays on disk unchanged, but the rescan no longer lists it. Reloading must let go of
+/// the loaded face (without reporting the unchanged file as changed), and reactivating reads the
+/// file fresh.
+#[test]
+fn reloading_lets_go_of_fonts_the_platform_no_longer_lists() {
+    let root = std::env::temp_dir().join(format!("dc-sysfonts-unlisted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = root.join("service/.r");
+    let fonts = root.join("fonts");
+    std::fs::create_dir_all(&service).unwrap();
+    std::fs::create_dir_all(&fonts).unwrap();
+    let path = service.join(".12345");
+    std::fs::write(&path, renamed("SourceSans3-It.ttf")).unwrap();
+    *LISTED.lock().unwrap() = vec![path.clone()];
+    let db = FontDb { font_files: listed, ..FontDb::with_font_dirs(vec![fonts]) };
+    let face = db.face(FAMILY, "Italic");
+    assert_eq!(face.family, FAMILY);
+    assert_eq!(face.source.path(), Some(path.as_path()));
+    assert!(db.has_family(FAMILY) && has(&db.families(), FAMILY));
+    let before = face.id();
+    // The font manager deactivates it: the file is untouched, the platform stops listing it.
+    LISTED.lock().unwrap().clear();
+    let reloaded = db.reload_fonts();
+    assert_eq!(reloaded.changed, Vec::<PathBuf>::new(), "an unchanged file isn't reported changed");
+    assert!(!db.has_family(FAMILY));
+    assert!(!has(&db.families(), FAMILY));
+    assert_eq!(db.face(FAMILY, "Italic").family, FALLBACK_FAMILY);
+    // Reactivated: found again, read fresh from the same unchanged file.
+    *LISTED.lock().unwrap() = vec![path.clone()];
+    assert_eq!(db.reload_fonts().changed, Vec::<PathBuf>::new());
+    assert!(db.has_family(FAMILY));
+    let face = db.face(FAMILY, "Italic");
+    assert_eq!(face.family, FAMILY);
+    assert_eq!(face.source.path(), Some(path.as_path()));
+    assert_ne!(face.id(), before, "reactivated font is read fresh");
+    LISTED.lock().unwrap().clear();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The user's macOS font folder (`~/Library/Fonts`) is scanned with its subfolders and uppercase
+/// extensions, and the #328 reload flows (edit in place, remove, install again under a new name)
+/// work on it.
+#[test]
+fn macos_user_font_folder_fonts_are_found_and_reload_reads_changes() {
+    use crate::testing::font_with_glyph;
+    let root = std::env::temp_dir().join(format!("dc-sysfonts-macos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let env =
+        craft_font_catalog::FontEnv { os: craft_font_catalog::Os::MacOs, root: root.clone(), home: Some(root.join("home")), ..Default::default() };
+    let user_fonts = root.join("home/Library/Fonts");
+    std::fs::create_dir_all(user_fonts.join("Sub")).unwrap();
+    std::fs::write(user_fonts.join("Sub/Sysfont-Regular.TTF"), renamed("SourceSans3-Regular.ttf")).unwrap();
+    std::fs::write(user_fonts.join("Sysfont-Bold.ttf"), renamed("SourceSans3-Bold.ttf")).unwrap();
+    let family = "DC Test Mac Reload";
+    let path = user_fonts.join("MacReload.ttf");
+    write_font(&path, &font_with_glyph(family, &['a'], 'W').unwrap(), 10);
+    let db = FontDb::with_font_dirs(font_dirs_in(&env, None));
+    assert_eq!(db.styles(FAMILY), ["Regular", "Bold"]);
+    let found = db.face(FAMILY, "Regular");
+    assert!(found.source.path().is_some_and(|p| p.starts_with(&user_fonts)), "loaded from {:?}", found.source.path());
+    let before = db.face(family, "Regular");
+    assert!(before.source.path().is_some_and(|p| p.starts_with(&user_fonts)));
+    let wide = before.advance(before.glyph_for('a'));
+    // Edited in place and installed again under the same name (#328).
+    write_font(&path, &font_with_glyph(family, &['a'], 'i').unwrap(), 20);
+    assert_eq!(db.face(family, "Regular").id(), before.id(), "a lookup alone doesn't read the file again");
+    let reloaded = db.reload_fonts();
+    assert!(reloaded.changed.contains(&path), "changed: {:?}", reloaded.changed);
+    let after = db.face(family, "Regular");
+    assert_ne!(after.id(), before.id());
+    let narrow = after.advance(after.glyph_for('a'));
+    assert!(narrow < wide, "the edited font sets 'a' as its i: {narrow} vs {wide}");
+    // Removed.
+    std::fs::remove_file(&path).unwrap();
+    let reloaded = db.reload_fonts();
+    assert!(reloaded.changed.contains(&path), "changed: {:?}", reloaded.changed);
+    assert!(!db.has_family(family));
+    assert_eq!(db.face(family, "Regular").family, FALLBACK_FAMILY);
+    // Installed again under a new name in the same folder.
+    let new_path = user_fonts.join("Sub/MacReload2.ttf");
+    write_font(&new_path, &font_with_glyph(family, &['a'], 'W').unwrap(), 30);
+    let reloaded = db.reload_fonts();
+    assert_eq!(reloaded.changed, Vec::<PathBuf>::new(), "the new file was never read");
+    assert!(db.has_family(family));
+    let again = db.face(family, "Regular");
+    assert_eq!(again.family, family);
+    assert_eq!(again.source.path(), Some(new_path.as_path()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Files the font store is still installing, or left by an interrupted install, sit in its
 /// `.staging` folder and are not installed fonts.
 #[test]
@@ -561,5 +673,310 @@ fn the_font_stores_staging_folder_is_not_scanned() {
     std::fs::write(store.join("sysfont/Sysfont-Regular.ttf"), renamed("SourceSans3-Regular.ttf")).unwrap();
     let db = FontDb::with_font_dirs(vec![store]);
     assert_eq!(db.styles(FAMILY), ["Regular"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// This test's platform list: `None` stands for a failed list.
+static FAILURE_LIST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+fn failure_listed() -> Option<Vec<PathBuf>> {
+    FAILURE_LIST.lock().unwrap().clone()
+}
+
+/// A transient failed platform list keeps the cataloged and loaded platform fonts; a successful
+/// empty list still deactivates them, and listing them again reads the file fresh.
+#[test]
+fn platform_list_failure_keeps_cataloged_and_loaded_fonts() {
+    let root = std::env::temp_dir().join(format!("dc-sysfonts-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = root.join("service/.r");
+    std::fs::create_dir_all(&service).unwrap();
+    let path = service.join(".12345");
+    std::fs::write(&path, renamed("SourceSans3-It.ttf")).unwrap();
+    *FAILURE_LIST.lock().unwrap() = Some(vec![path.clone()]);
+    let db = FontDb { font_files: failure_listed, ..FontDb::with_font_dirs(Vec::new()) };
+    let face = db.face(FAMILY, "Italic");
+    assert_eq!(face.family, FAMILY);
+    assert_eq!(face.source.path(), Some(path.as_path()));
+    let before = face.id();
+    assert!(db.has_family(FAMILY) && has(&db.families(), FAMILY));
+    assert!(db.scoped(0).family_infos().iter().any(|i| i.family == FAMILY));
+    // A failed list is not an empty list: nothing is dropped, hidden or reported changed.
+    *FAILURE_LIST.lock().unwrap() = None;
+    let reloaded = db.reload_fonts();
+    assert_eq!(reloaded.changed, Vec::<PathBuf>::new(), "an unchanged file isn't reported changed");
+    assert!(db.has_family(FAMILY));
+    let kept = db.face(FAMILY, "Italic");
+    assert_eq!(kept.family, FAMILY);
+    assert_eq!(kept.source.path(), Some(path.as_path()));
+    assert_eq!(kept.id(), before, "the preserved face stays loaded");
+    assert!(has(&db.families(), FAMILY));
+    assert!(db.scoped(0).family_infos().iter().any(|i| i.family == FAMILY));
+    // A successful empty list deactivates it.
+    *FAILURE_LIST.lock().unwrap() = Some(Vec::new());
+    assert_eq!(db.reload_fonts().changed, Vec::<PathBuf>::new());
+    assert!(!db.has_family(FAMILY));
+    assert!(!has(&db.families(), FAMILY));
+    assert_eq!(db.face(FAMILY, "Italic").family, FALLBACK_FAMILY);
+    // Reactivated: listed again, read fresh from the same unchanged file.
+    *FAILURE_LIST.lock().unwrap() = Some(vec![path.clone()]);
+    assert_eq!(db.reload_fonts().changed, Vec::<PathBuf>::new());
+    assert!(db.has_family(FAMILY));
+    let again = db.face(FAMILY, "Italic");
+    assert_eq!(again.family, FAMILY);
+    assert_eq!(again.source.path(), Some(path.as_path()));
+    assert_ne!(again.id(), before, "reactivated font is read fresh");
+    // A platform file removed while the list keeps failing is noticed (no folder mtime) and
+    // recorded missing by the failed rescan, so the watcher goes quiet instead of looping.
+    *FAILURE_LIST.lock().unwrap() = None;
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "quiet after the failed-list reload");
+    std::fs::remove_file(&path).unwrap();
+    assert!(db.fonts_changed(), "a removed platform file is noticed during a failed list");
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "a failed rescan records the missing file as None and goes quiet");
+    write_font(&path, &renamed("SourceSans3-It.ttf"), 30);
+    assert!(db.fonts_changed(), "the appearing platform file is noticed against a None stamp");
+    *FAILURE_LIST.lock().unwrap() = Some(vec![path.clone()]);
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "quiet after the successful reload");
+    *FAILURE_LIST.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
+static HIDDEN_LIST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn hidden_listed() -> Option<Vec<PathBuf>> {
+    HIDDEN_LIST.lock().unwrap().clone()
+}
+
+/// On macOS a complete, non-empty CoreText list is the visible set: an unlisted folder font is
+/// missing from the font menu (family_infos) but still resolves, while an empty or failed list
+/// hides nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hidden_platform_fonts_are_resolvable_but_not_listed() {
+    use crate::testing::font_with;
+    let dir = std::env::temp_dir().join(format!("dc-sysfonts-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = "DC Hidden Listed";
+    let b = "DC Hidden Unlisted";
+    let a_path = dir.join("A.ttf");
+    let b_path = dir.join("B.ttf");
+    std::fs::write(&a_path, font_with(a, &['a']).unwrap()).unwrap();
+    std::fs::write(&b_path, font_with(b, &['b']).unwrap()).unwrap();
+    *HIDDEN_LIST.lock().unwrap() = Some(vec![a_path.clone()]);
+    let db = FontDb { font_files: hidden_listed, ..FontDb::with_font_dirs(vec![dir.clone()]) };
+    let listed = |infos: &[crate::FamilyInfo], family: &str| infos.iter().any(|i| i.family.eq_ignore_ascii_case(family));
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a), "listed family in menu");
+    assert!(!listed(&infos, b), "unlisted family hidden from menu: {infos:?}");
+    // Lookups still see the hidden family, loaded or not.
+    let families = db.families();
+    assert!(has(&families, a) && has(&families, b));
+    assert!(db.has_family(b));
+    assert_eq!(db.styles(b), ["Regular"]);
+    let face = db.face(b, "Regular");
+    assert_eq!(face.family, b);
+    assert_eq!(face.source.path(), Some(b_path.as_path()));
+    assert!(!listed(&db.scoped(0).family_infos(), b), "hidden loaded face stays out of the menu");
+    // A failed list keeps the previous visibility filter for known paths: b stays hidden but
+    // resolvable, while a font installed during the failure is visible.
+    *HIDDEN_LIST.lock().unwrap() = None;
+    let c = "DC Hidden New During Failure";
+    let c_path = dir.join("C.ttf");
+    std::fs::write(&c_path, font_with(c, &['c']).unwrap()).unwrap();
+    db.reload_fonts();
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a) && !listed(&infos, b), "failed list keeps the hidden family hidden: {infos:?}");
+    assert!(listed(&infos, c), "a font installed during the failure is visible: {infos:?}");
+    assert!(db.has_family(b));
+    assert_eq!(db.face(b, "Regular").family, b);
+    assert_eq!(db.face(c, "Regular").source.path(), Some(c_path.as_path()));
+    // Listed by name: visible again.
+    *HIDDEN_LIST.lock().unwrap() = Some(vec![a_path.clone(), b_path.clone()]);
+    db.reload_fonts();
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a) && listed(&infos, b), "both listed: {infos:?}");
+    // Hidden again, then an empty list hides nothing.
+    *HIDDEN_LIST.lock().unwrap() = Some(vec![a_path.clone()]);
+    db.reload_fonts();
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a) && !listed(&infos, b), "only a listed: {infos:?}");
+    *HIDDEN_LIST.lock().unwrap() = Some(Vec::new());
+    db.reload_fonts();
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a) && listed(&infos, b), "empty list hides nothing: {infos:?}");
+    // A failed list hides nothing either (nothing was filtered before it).
+    *HIDDEN_LIST.lock().unwrap() = None;
+    db.reload_fonts();
+    let infos = db.scoped(0).family_infos();
+    assert!(listed(&infos, a) && listed(&infos, b), "failed list hides nothing: {infos:?}");
+    *HIDDEN_LIST.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+static VISIBLE_PREF_LIST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn visible_pref_listed() -> Option<Vec<PathBuf>> {
+    VISIBLE_PREF_LIST.lock().unwrap().clone()
+}
+
+/// When a family/style has a hidden old copy and a visible new one, the visible file loads first,
+/// and a reload drops the hidden old face (without reporting it changed).
+#[cfg(target_os = "macos")]
+#[test]
+fn visible_copy_of_a_family_loads_before_a_hidden_one() {
+    use crate::testing::font_with_glyph;
+    let dir = std::env::temp_dir().join(format!("dc-sysfonts-visible-pref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let family = "DC Test Visible Pref";
+    let old_path = dir.join("AOld.ttf");
+    let new_path = dir.join("ZNew.ttf");
+    write_font(&old_path, &font_with_glyph(family, &['a'], 'W').unwrap(), 10);
+    write_font(&new_path, &font_with_glyph(family, &['a'], 'i').unwrap(), 10);
+    // Both visible: the path order loads the old copy first.
+    *VISIBLE_PREF_LIST.lock().unwrap() = Some(vec![old_path.clone(), new_path.clone()]);
+    let db = FontDb { font_files: visible_pref_listed, ..FontDb::with_font_dirs(vec![dir.clone()]) };
+    let both = db.face(family, "Regular");
+    assert_eq!(both.source.path(), Some(old_path.as_path()));
+    let wide = both.advance(both.glyph_for('a'));
+    // Relist only the new copy: the hidden old face is dropped (not reported changed), and the
+    // new copy resolves and sets 'a' narrow.
+    *VISIBLE_PREF_LIST.lock().unwrap() = Some(vec![new_path.clone()]);
+    let reloaded = db.reload_fonts();
+    assert_eq!(reloaded.changed, Vec::<PathBuf>::new(), "the hidden old file is unchanged, not reported changed");
+    let after = db.face(family, "Regular");
+    assert_eq!(after.source.path(), Some(new_path.as_path()));
+    assert_ne!(after.id(), both.id());
+    let narrow = after.advance(after.glyph_for('a'));
+    assert!(narrow < wide, "the visible copy sets 'a' as its i: {narrow} vs {wide}");
+    // A fresh database with only the new copy visible loads it first.
+    let fresh = FontDb { font_files: visible_pref_listed, ..FontDb::with_font_dirs(vec![dir.clone()]) };
+    let loaded = fresh.face(family, "Regular");
+    assert_eq!(loaded.source.path(), Some(new_path.as_path()));
+    *VISIBLE_PREF_LIST.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+static MIXED_STYLE_LIST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn mixed_style_listed() -> Option<Vec<PathBuf>> {
+    MIXED_STYLE_LIST.lock().unwrap().clone()
+}
+
+/// A family with a visible Regular and a hidden Black style shows only Regular in menus/styles
+/// while the hidden Black still resolves by name, and style linking only picks visible styles.
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_visible_and_hidden_family_styles_hide_the_hidden_ones() {
+    use crate::testing::{font_with_wws, with_table_u16};
+    let dir = std::env::temp_dir().join(format!("dc-sysfonts-mixed-styles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let family = "DC Mixed Style Family";
+    let regular_path = dir.join("Regular.ttf");
+    let black_path = dir.join("Black.ttf");
+    std::fs::write(&regular_path, font_with_wws(family, "Regular", family, "Regular", &['a']).unwrap()).unwrap();
+    let black_bytes = with_table_u16(font_with_wws(family, "Black", family, "Black", &['a']).unwrap(), b"OS/2", 4, 900).unwrap();
+    std::fs::write(&black_path, black_bytes).unwrap();
+    *MIXED_STYLE_LIST.lock().unwrap() = Some(vec![regular_path.clone()]);
+    let db = FontDb { font_files: mixed_style_listed, ..FontDb::with_font_dirs(vec![dir.clone()]) };
+    assert!(db.scoped(0).family_infos().iter().any(|i| i.family == family));
+    assert_eq!(db.styles(family), ["Regular"], "only the visible style is listed");
+    // Hidden Black resolves by explicit name with its own weight/slant, while menus hide it.
+    assert!(db.scoped(0).has_style(family, "Black"));
+    assert_eq!(db.traits_of(family, "Black"), (900.0, false));
+    assert_ne!(db.traits_of(family, "Black").0, db.traits_of(family, "Regular").0, "Black differs from Regular");
+    assert_eq!(db.styles(family), ["Regular"], "hidden style stays out of styles");
+    // Force the hidden style to load; it still resolves, but menus keep hiding it.
+    let black = db.face(family, "Black");
+    assert_eq!(black.family, family);
+    assert_eq!(black.source.path(), Some(black_path.as_path()));
+    assert!(db.scoped(0).has_style(family, "Black"));
+    assert_eq!(db.traits_of(family, "Black"), (900.0, false));
+    assert_eq!(db.styles(family), ["Regular"], "hidden loaded style stays out of styles");
+    assert_eq!(db.face(family, "Black").source.path(), Some(black_path.as_path()));
+    // Style linking only picks among visible styles: no visible bold exists.
+    assert_eq!(db.linked_style(family, "Regular", Some(true), None), None, "hidden Black is not linked");
+    assert_eq!(db.linked_style(family, "Regular", None, None), Some("Regular".to_string()));
+    *MIXED_STYLE_LIST.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+static CHANGE_LIST: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+fn change_listed() -> Option<Vec<PathBuf>> {
+    CHANGE_LIST.lock().unwrap().clone()
+}
+
+/// The cheap change checks notice folder additions/edits/removals, a cataloged file edit, and a
+/// changed platform list, and go quiet after a reload; a failed platform list is not a change.
+#[test]
+fn fonts_changed_notices_dir_file_and_platform_changes() {
+    use crate::testing::{font_with, font_with_glyph};
+    let root = std::env::temp_dir().join(format!("dc-sysfonts-changed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("fonts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let service = root.join("service/.r");
+    std::fs::create_dir_all(&service).unwrap();
+    let service_one = service.join(".11111");
+    let service_two = service.join(".22222");
+    std::fs::write(&service_one, renamed("SourceSans3-It.ttf")).unwrap();
+    std::fs::write(&service_two, font_with("DC Test Service Two", &['a']).unwrap()).unwrap();
+    *CHANGE_LIST.lock().unwrap() = Some(vec![service_one.clone()]);
+    let db = FontDb { font_files: change_listed, ..FontDb::with_font_dirs(vec![dir.clone()]) };
+    db.load_system_fonts();
+    assert!(!db.fonts_changed(), "nothing changed since the scan");
+    assert!(!db.platform_fonts_changed(), "the list matches the scan");
+    // New file in the folder.
+    let family = "DC Test Change";
+    let path = dir.join("Change.ttf");
+    write_font(&path, &font_with(family, &['a']).unwrap(), 10);
+    assert!(db.fonts_changed(), "a new file changes its folder");
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "quiet after reload");
+    // Loaded font edited in place with a future mtime.
+    let before = db.face(family, "Regular");
+    write_font(&path, &font_with_glyph(family, &['a'], 'i').unwrap(), 20);
+    assert!(db.fonts_changed(), "an edited installed file is noticed");
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "quiet after reload");
+    let after = db.face(family, "Regular");
+    assert_ne!(after.id(), before.id(), "the edited file is read again");
+    // Removed file.
+    std::fs::remove_file(&path).unwrap();
+    assert!(db.fonts_changed(), "a removed file is noticed");
+    db.reload_fonts();
+    assert!(!db.fonts_changed(), "quiet after reload");
+    // Platform list changed to a different file.
+    *CHANGE_LIST.lock().unwrap() = Some(vec![service_two.clone()]);
+    assert!(db.platform_fonts_changed(), "a different platform list is noticed");
+    db.reload_fonts();
+    assert!(!db.platform_fonts_changed(), "quiet after reload");
+    // A failed platform list is not a change.
+    *CHANGE_LIST.lock().unwrap() = None;
+    assert!(!db.platform_fonts_changed(), "a failed list is not a change");
+    // A fresh database whose first platform list failed recognizes a later non-empty list as a
+    // change so a watcher can recover the platform-listed fonts.
+    let fresh = FontDb { font_files: change_listed, ..FontDb::with_font_dirs(Vec::new()) };
+    fresh.load_system_fonts();
+    assert!(!fresh.platform_fonts_changed(), "no recorded list and current failure: no change");
+    *CHANGE_LIST.lock().unwrap() = Some(Vec::new());
+    assert!(!fresh.platform_fonts_changed(), "empty list after a failed one: no change");
+    *CHANGE_LIST.lock().unwrap() = Some(vec![service_one.clone()]);
+    assert!(fresh.platform_fonts_changed(), "non-empty list after a failed one: change");
+    fresh.reload_fonts();
+    assert!(!fresh.platform_fonts_changed(), "quiet after reload");
+    *CHANGE_LIST.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -697,7 +697,7 @@ pub fn watch_panics() {
 
 /// A source file of wgpu (`wgpu-core-30.0.1/src/…`, `wgpu-hal-…`), egui-wgpu or naga.
 fn in_graphics_stack(file: &str) -> bool {
-    file.split(['/', '\\']).any(|dir| ["wgpu-", "egui-wgpu-", "naga-"].iter().any(|p| dir.starts_with(p)))
+    file.split(['/', '\\']).any(|dir| dir == "egui-wgpu" || ["wgpu-", "egui-wgpu-", "naga-"].iter().any(|p| dir.starts_with(p)))
 }
 
 /// The adapter to start again without: the one picked, when the graphics failed while the window

@@ -2109,4 +2109,297 @@ mod tests {
         assert_eq!(applied(&h).last().map(|(_, p)| p.clone()), Some(json!({"name": "Cedar", "clearOverrides": true})), "Alt+Shift applies, clearing");
         assert_eq!(picked_paragraph_styles(&h), vec!["Cedar".to_owned()], "and selects the row alone");
     }
+
+    /// The Character Styles panel, then the window's dialogs, in the order the app draws them.
+    fn character_and_dialogs(app: &mut DesignApp, ui: &mut egui::Ui) {
+        character(app, ui);
+        crate::dialogs::show(app, &ui.ctx().clone());
+    }
+
+    /// The shortcuts, the Paragraph Styles panel, then the window's dialogs.
+    fn shortcuts_then_paragraph_and_dialogs(app: &mut DesignApp, ui: &mut egui::Ui) {
+        crate::menus::shortcuts(app, &ui.ctx().clone());
+        paragraph(app, ui);
+        crate::dialogs::show(app, &ui.ctx().clone());
+    }
+
+    /// The shortcuts, the Character Styles panel, then the window's dialogs.
+    fn shortcuts_then_character_and_dialogs(app: &mut DesignApp, ui: &mut egui::Ui) {
+        crate::menus::shortcuts(app, &ui.ctx().clone());
+        character(app, ui);
+        crate::dialogs::show(app, &ui.ctx().clone());
+    }
+
+    /// Whether a style panel lists a row named `name`.
+    fn has_style_row(h: &Harness<'_, DesignApp>, name: &str) -> bool {
+        use egui::accesskit::Role;
+        h.query_all_by(|node| matches!(node.role(), Role::TreeItem | Role::ListItem) && node.label().is_some_and(|label| names_row(&label, name)))
+            .next()
+            .is_some()
+    }
+
+    /// A document with paragraph style `Body` (carrying GREP, nested and drop-cap settings, and a child `Child` based
+    /// on it) applied to its text.
+    fn styled_body_with_child() -> DesignApp {
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.character.create", json!({"name": "Emph", "chars": {"underline": true}})).unwrap();
+        app.run(
+            "style.paragraph.create",
+            json!({
+                "name": "Body",
+                "para": {
+                    "spaceAfter": 6,
+                    "nestedStyles": [{"style": "Emph", "through": true, "count": 1, "until": {"kind": "words"}}],
+                    "grepStyles": [{"style": "Emph", "pattern": "\\d+"}],
+                    "dropCapLines": 2, "dropCapChars": 1, "dropCapStyle": "Emph"
+                },
+                "chars": {"size": 11}
+            }),
+        )
+        .unwrap();
+        app.run("style.paragraph.create", json!({"name": "Child", "basedOn": "Body"})).unwrap();
+        let f = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "Hello 42"})).unwrap();
+        app.run("text.select", json!({"story": f["story"], "anchor": 0, "focus": 8})).unwrap();
+        app.run("style.paragraph.apply", json!({"name": "Body"})).unwrap();
+        app
+    }
+
+    /// Editing a paragraph style from its panel row updates the style, the text using it and its based-on child, and
+    /// keeps the style's GREP, nested and drop-cap settings.
+    #[test]
+    fn paragraph_style_edited_from_the_panel_row_updates_text_and_keeps_its_child_and_settings() {
+        use crate::dialogs::framework::style_forms::tests::{click, type_into};
+        use egui::accesskit::Role;
+        let app = styled_body_with_child();
+        let before = app.session.active().unwrap().doc.styles.para("Body").cloned().unwrap();
+        let mut h = panel_harness_stepped(app, vec2(1000.0, 800.0), true, paragraph_and_dialogs, 0.05);
+
+        text_style_row_double(&mut h, "Body", egui::Modifiers::NONE);
+        assert_eq!(
+            h.state().ui.dialog.as_ref().map(|d| (d.id.as_str(), d.s("name"))),
+            Some(("paragraphStyleOptions", "Body".to_owned())),
+            "a double click on the row opens Paragraph Style Options"
+        );
+        click(&mut h, Role::ListItem, "Indents and Spacing");
+        type_into(&mut h, Role::TextInput, "Left Indent:", "10pt");
+        text_style_type(&mut h, egui::Key::Tab, None);
+        click(&mut h, Role::Button, "OK");
+
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        {
+            let styles = &h.state().session.active().unwrap().doc.styles;
+            let after = styles.para("Body").expect("Body remains");
+            assert_eq!(after.para.left_indent, Some(10.0), "the edited left indent is saved on the style");
+            assert_eq!(after.para.grep_styles, before.para.grep_styles, "GREP styles survive");
+            assert_eq!(after.para.nested_styles, before.para.nested_styles, "nested styles survive");
+            assert_eq!(after.para.drop_cap_lines, before.para.drop_cap_lines, "drop cap lines survive");
+            assert_eq!(after.para.drop_cap_style, before.para.drop_cap_style, "drop cap style survives");
+            assert_eq!(after.chars, before.chars, "the style's character attributes are untouched");
+            assert!(after.para.grep_styles.as_ref().is_some_and(|g| g.iter().any(|g| g.style == "Emph")), "the GREP style still names Emph");
+            let child = styles.para("Child").expect("Child remains");
+            assert_eq!(child.based_on.as_deref(), Some("Body"), "Child is still based on Body");
+            assert_eq!(styles.resolve_para_style("Child").0.left_indent, 10.0, "Child resolves Body's new indent");
+        }
+        let attrs = h.state_mut().run("type.selectionAttrs", json!({})).unwrap();
+        assert_eq!(attrs["paragraphStyle"], "Body");
+        assert_eq!(attrs["para"]["leftIndent"].as_f64(), Some(10.0), "the text using Body shows the new indent");
+        assert_eq!(attrs["chars"]["size"].as_f64(), Some(11.0), "and keeps the style's size");
+    }
+
+    /// Deleting a paragraph style from its panel row removes it, falls the text back to No Paragraph Style and keeps
+    /// the text's look.
+    #[test]
+    fn paragraph_style_delete_from_the_panel_row_removes_the_style_and_keeps_the_text_look() {
+        use crate::dialogs::framework::style_forms::tests::click;
+        use egui::accesskit::Role;
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.paragraph.create", json!({"name": "Body", "chars": {"size": 15}, "para": {"leftIndent": 12}})).unwrap();
+        app.run("style.paragraph.create", json!({"name": "Other"})).unwrap();
+        let f = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "Hello"})).unwrap();
+        let story = designcraft_doc::StoryId(f["story"].as_u64().unwrap());
+        app.run("text.select", json!({"story": f["story"], "anchor": 0, "focus": 5})).unwrap();
+        app.run("style.paragraph.apply", json!({"name": "Body"})).unwrap();
+        let mut h = panel_harness(app, vec2(1000.0, 800.0), true, shortcuts_then_paragraph_and_dialogs);
+
+        text_style_row_click(&mut h, "Body");
+        text_style_type(&mut h, egui::Key::Delete, None);
+        text_style_steps(&mut h, 2);
+        let dialog = h.state().ui.dialog.as_ref().expect("Delete opens Delete Paragraph Style");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("deleteParagraphStyle", "Body".to_owned()));
+        click(&mut h, Role::Button, "OK");
+
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        {
+            let doc = &h.state().session.active().unwrap().doc;
+            assert!(doc.styles.para("Body").is_none(), "Body is deleted");
+            assert!(doc.styles.para("Other").is_some(), "Other remains");
+            assert_eq!(doc.story(story).unwrap().paras[0].style, designcraft_doc::NO_PARA_STYLE, "the paragraph falls back to No Paragraph Style");
+        }
+        let attrs = h.state_mut().run("type.selectionAttrs", json!({})).unwrap();
+        assert_eq!(attrs["paragraphStyle"], designcraft_doc::NO_PARA_STYLE);
+        assert_eq!(attrs["chars"]["size"].as_f64(), Some(15.0), "Preserve Formatting keeps the style's size");
+        assert_eq!(attrs["para"]["leftIndent"].as_f64(), Some(12.0), "and its indent");
+        assert!(!has_style_row(&h, "Body"), "the panel no longer lists Body");
+        assert!(has_style_row(&h, "Other"), "and lists Other");
+    }
+
+    /// Editing a character style from its panel row updates the style and the selected text and keeps its base.
+    #[test]
+    fn character_style_edited_from_the_panel_row_updates_text_and_keeps_its_base() {
+        use crate::dialogs::framework::style_forms::tests::{click, type_into};
+        use egui::accesskit::Role;
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        // The Basic Character Formats section lists fonts; English names keep the menu off system fallback glyphs.
+        app.session.prefs.show_font_names_in_english = true;
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.character.create", json!({"name": "Base", "chars": {"underline": true}})).unwrap();
+        app.run("style.character.create", json!({"name": "Emph", "basedOn": "Base", "chars": {"tracking": 20}})).unwrap();
+        let f = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "Hello world"})).unwrap();
+        app.run("text.select", json!({"story": f["story"], "anchor": 0, "focus": 5})).unwrap();
+        app.run("style.character.apply", json!({"name": "Emph"})).unwrap();
+        let mut h = panel_harness_stepped(app, vec2(1000.0, 800.0), true, character_and_dialogs, 0.05);
+
+        text_style_row_double(&mut h, "Emph", egui::Modifiers::NONE);
+        assert_eq!(
+            h.state().ui.dialog.as_ref().map(|d| (d.id.as_str(), d.s("name"))),
+            Some(("characterStyleOptions", "Emph".to_owned())),
+            "a double click on the row opens Character Style Options"
+        );
+        click(&mut h, Role::ListItem, "Basic Character Formats");
+        type_into(&mut h, Role::SpinButton, "Size:", "14pt");
+        click(&mut h, Role::Button, "OK");
+
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        {
+            let styles = &h.state().session.active().unwrap().doc.styles;
+            let emph = styles.char_style("Emph").expect("Emph remains");
+            assert_eq!(emph.chars.size, Some(14.0), "the edited size is saved on the style");
+            assert_eq!(emph.chars.tracking, Some(20.0), "the style's tracking stays");
+            assert_eq!(emph.based_on.as_deref(), Some("Base"), "Emph is still based on Base");
+            assert_eq!(styles.char_style("Base").and_then(|s| s.chars.underline), Some(true), "Base is untouched");
+        }
+        let attrs = h.state_mut().run("type.selectionAttrs", json!({})).unwrap();
+        assert_eq!(attrs["characterStyle"], "Emph");
+        assert_eq!(attrs["chars"]["size"].as_f64(), Some(14.0), "the selected text reflects the new size");
+        assert_eq!(attrs["chars"]["tracking"].as_f64(), Some(20.0), "and keeps the style's own tracking");
+        assert_eq!(attrs["chars"]["underline"], true, "and underline from Base");
+    }
+
+    /// Deleting a character style from its panel row removes it, falls the text back to None and keeps the look as
+    /// local overrides.
+    #[test]
+    fn character_style_delete_from_the_panel_row_removes_the_style_and_keeps_the_text_look() {
+        use crate::dialogs::framework::style_forms::tests::click;
+        use egui::accesskit::Role;
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.character.create", json!({"name": "Emph", "chars": {"underline": true, "tracking": 20}})).unwrap();
+        let f = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "Hello world"})).unwrap();
+        app.run("text.select", json!({"story": f["story"], "anchor": 0, "focus": 5})).unwrap();
+        app.run("style.character.apply", json!({"name": "Emph"})).unwrap();
+        let mut h = panel_harness(app, vec2(1000.0, 800.0), true, shortcuts_then_character_and_dialogs);
+
+        text_style_row_click(&mut h, "Emph");
+        text_style_type(&mut h, egui::Key::Delete, None);
+        text_style_steps(&mut h, 2);
+        let dialog = h.state().ui.dialog.as_ref().expect("Delete opens Delete Character Style");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("deleteCharacterStyle", "Emph".to_owned()));
+        click(&mut h, Role::Button, "OK");
+
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        assert!(h.state().session.active().unwrap().doc.styles.char_style("Emph").is_none(), "Emph is deleted");
+        let attrs = h.state_mut().run("type.selectionAttrs", json!({})).unwrap();
+        assert_eq!(attrs["characterStyle"], designcraft_doc::NO_CHAR_STYLE, "the text falls back to None");
+        assert_eq!(attrs["chars"]["underline"], true, "Preserve Formatting keeps underline as a local override");
+        assert_eq!(attrs["chars"]["tracking"].as_f64(), Some(20.0), "and tracking");
+        assert!(!has_style_row(&h, "Emph"), "the panel no longer lists Emph");
+    }
+
+    /// The Paragraph Styles row context menu's Edit and Delete both go through their dialogs: OK saves the edit,
+    /// and OK deletes the style.
+    #[test]
+    fn paragraph_style_row_context_menu_opens_edit_and_delete_dialogs() {
+        use crate::dialogs::framework::style_forms::tests::{click, type_into};
+        use egui::accesskit::Role;
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.paragraph.create", json!({"name": "Body"})).unwrap();
+        app.run("style.paragraph.create", json!({"name": "Other"})).unwrap();
+        let mut h = panel_harness(app, vec2(1000.0, 800.0), true, paragraph_and_dialogs);
+
+        text_style_row_press(&mut h, "Body", egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        text_style_click_item(&mut h, "Edit \"Body\"…");
+        let dialog = h.state().ui.dialog.as_ref().expect("Edit opens Paragraph Style Options");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("paragraphStyleOptions", "Body".to_owned()));
+        click(&mut h, Role::ListItem, "Indents and Spacing");
+        type_into(&mut h, Role::TextInput, "Left Indent:", "10pt");
+        text_style_type(&mut h, egui::Key::Tab, None);
+        click(&mut h, Role::Button, "OK");
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        assert_eq!(
+            h.state().session.active().unwrap().doc.styles.para("Body").and_then(|s| s.para.left_indent),
+            Some(10.0),
+            "Edit saves the edited indent on Body"
+        );
+        text_style_steps(&mut h, 5);
+
+        text_style_row_press(&mut h, "Body", egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        text_style_click_item(&mut h, "Delete Paragraph Style…");
+        let dialog = h.state().ui.dialog.as_ref().expect("Delete opens Delete Paragraph Style");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("deleteParagraphStyle", "Body".to_owned()));
+        assert!(h.state().session.active().unwrap().doc.styles.para("Body").is_some(), "the dialog only asks");
+        click(&mut h, Role::Button, "OK");
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        assert!(h.state().session.active().unwrap().doc.styles.para("Body").is_none(), "Delete removes Body");
+        assert!(h.state().session.active().unwrap().doc.styles.para("Other").is_some(), "Other remains");
+    }
+
+    /// The Character Styles row context menu's Edit and Delete both go through their dialogs: OK saves the edit,
+    /// and OK deletes the style.
+    #[test]
+    fn character_style_row_context_menu_opens_edit_and_delete_dialogs() {
+        use crate::dialogs::framework::style_forms::tests::{click, type_into};
+        use egui::accesskit::Role;
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.ui.language = "en".to_owned();
+        // The Basic Character Formats section lists fonts; English names keep the menu off system fallback glyphs.
+        app.session.prefs.show_font_names_in_english = true;
+        app.run("file.new", json!({})).unwrap();
+        app.run("style.character.create", json!({"name": "Emph", "chars": {"tracking": 20}})).unwrap();
+        app.run("style.character.create", json!({"name": "Other"})).unwrap();
+        let mut h = panel_harness(app, vec2(1000.0, 800.0), true, character_and_dialogs);
+
+        text_style_row_press(&mut h, "Emph", egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        text_style_click_item(&mut h, "Edit \"Emph\"…");
+        let dialog = h.state().ui.dialog.as_ref().expect("Edit opens Character Style Options");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("characterStyleOptions", "Emph".to_owned()));
+        click(&mut h, Role::ListItem, "Basic Character Formats");
+        type_into(&mut h, Role::SpinButton, "Size:", "14pt");
+        text_style_type(&mut h, egui::Key::Tab, None);
+        click(&mut h, Role::Button, "OK");
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        assert_eq!(
+            h.state().session.active().unwrap().doc.styles.char_style("Emph").and_then(|s| s.chars.size),
+            Some(14.0),
+            "Edit saves the edited size on Emph"
+        );
+        text_style_steps(&mut h, 5);
+
+        text_style_row_press(&mut h, "Emph", egui::PointerButton::Secondary, egui::Modifiers::NONE);
+        text_style_click_item(&mut h, "Delete Character Style…");
+        let dialog = h.state().ui.dialog.as_ref().expect("Delete opens Delete Character Style");
+        assert_eq!((dialog.id.as_str(), dialog.s("name")), ("deleteCharacterStyle", "Emph".to_owned()));
+        assert!(h.state().session.active().unwrap().doc.styles.char_style("Emph").is_some(), "the dialog only asks");
+        click(&mut h, Role::Button, "OK");
+        assert!(h.state().ui.dialog.is_none(), "OK closes the dialog");
+        assert!(h.state().session.active().unwrap().doc.styles.char_style("Emph").is_none(), "Delete removes Emph");
+        assert!(h.state().session.active().unwrap().doc.styles.char_style("Other").is_some(), "Other remains");
+    }
 }

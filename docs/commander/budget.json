@@ -1,0 +1,229 @@
+{
+  "monthly_cap_usd": 16.0,
+  "period_start": "2026-12-25",
+  "spent_usd": 14.37,
+  "reserved_usd": 0.0,
+  "last_updated": "2026-12-28T16:24:12Z",
+  "tasks": [
+    {
+      "id": "TARGET-DISK-BUDGET",
+      "date": "2026-12-28",
+      "estimate_usd": 0.1,
+      "cap_usd": 0.25,
+      "spent_usd": 0.05,
+      "budget_agent": "not-run",
+      "result": "PASS",
+      "note": "operator request: add 100 GB target/debug rule + trim target. Added AGENTS.md Paths bullet (target/debug MUST NOT exceed 100 GB; over budget delete incremental caches, stale unit dirs, *.rcgu.o first, not cargo clean) + mirror in .opencode/agents/commander.md (untracked). Cleanup: rm target/debug/incremental + target/wasm32-unknown-unknown/debug/incremental (incremental caches) and 930,132 *.rcgu.o under target/debug/build (accumulated codegen objects); kept rlibs/rmeta/fingerprints/binaries/examples/build-script outputs. Sizes: target 108->34 GB, target/debug 102->31 GB, wasm 6.2->3.7 GB, volume free 815->890 GiB. Verified cargo check -p xtask 3.55s, cargo build -p xtask 0.88s, cargo test -p designcraft-geom --no-run recompiled+linked 5.54s; git diff AGENTS.md only new bullet; cargo xtask ci not run (docs/ops only). today 1.87->1.93, 30-day 14.32->14.37"
+    },
+    {
+      "id": "TYPE-MENU-RISKS",
+      "date": "2026-12-28",
+      "estimate_usd": 0.6,
+      "cap_usd": 1.2,
+      "spent_usd": 0.3,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "today 1.58 -> 1.87, 30-day 14.03 -> 14.32; attended TYPE-MENU-ESSENTIALS residuals: Zero Width Joiner U+200D menu/panel + MarkKind::Joiner painted chain-link mark + line_marks cluster-following emission with cluster_following_x (rtl ? g.x : g.x+g.adv); fonts alternate_glyphs now one entry per (character, tag) changed (shared gid allowed across tags, sorted by ch stable caller tag order); Glyphs panel one batched alternate_glyphs call over master tag order, category_cells filter/sort/dedup per category, 4-face LRU GlyphCategoryCache keyed family/style/scope/reload epoch; legacy unused glyphs::grid removed; ci/device tests strengthened (compose hidden 15, fonts features 3, panels::glyphs 28, hidden_marks 1, menus 145, special_characters 1, find_glyph 1); reviewer cycle1 FAIL (master dedup dropped later-category cells — Source Serif 4 Semibold smcp 330->23, ss01 26->0; RTL cluster mark side; test gaps) fixed -> cycle2 PASS (minor residual LTR multi-glyph Indic conjunct cluster placement); verifier fmt clean, tests 194 total, clippy 3 crates all-targets -D warnings clean, layers OK (21); full xtask ci not run (known pre-existing free_transform); i18n English fallback accepted per AGENTS rule 16; docs target-app-parity updated"
+    },
+    {
+      "id": "TYPE-MENU-ESSENTIALS",
+      "date": "2026-12-28",
+      "estimate_usd": 2.5,
+      "cap_usd": 5.0,
+      "spent_usd": 0.62,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "today 0.97 -> 1.58, 30-day 13.41 -> 14.03; Type menu completeness (Dagger/Double Dagger, Ideographic Space, Zero Width Non-Joiner) + 5 dedicated insert commands with InDesign default shortcuts (Nonbreaking Space Cmd+Alt+X, Discretionary Hyphen Cmd+Shift+-, Nonbreaking Hyphen Cmd+Alt+-, Em Dash Alt+Shift+-, En Dash Alt+-) + text.insert features? param (per-run/per-paragraph, one undo step) + fonts alternate_glyphs + render glyph_id_grid + Glyphs panel Show filter (Entire Font/Alternates/offered OpenType categories, cached per face/scope/reload epoch) with click-select double-click-insert and feature-aware recent/insertion; Find/Change chooser keeps single-click picking via GridOptions pick_on_click; Change Case already had all four cases; reviewer cycle1 FAIL (3 major + minors) fixed with regression tests -> cycle2 PASS; verifier: fmt clean, fonts features 3, render glyphs 5, engine cmd::text::edit 24 + cmd::text 115, ui menus 145, special_characters 1, glyphs 24, find_glyph 1 + find_change_glyph 1, clippy 4 crates all-targets clean, layers OK (21); full xtask ci not run (known pre-existing free_transform); docs target-app-parity + ROADMAP updated; residuals: ZWJ absent, one alternate per char, session cache retention, legacy grid() helper"
+    },
+    {
+      "id": "INDD-CORPUS-RISKS",
+      "date": "2026-12-28",
+      "estimate_usd": 0.25,
+      "cap_usd": 0.6,
+      "spent_usd": 0.08,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "follow-up to INDD-CORPUS residual risks, no compatibility/product fix; only docs/corpus/indd-idml/measure.py + README.md changed: error/fetch sanitization redacts absolute POSIX roots incl spaces, generic absolute tokens, Windows drive paths (\\ or /), file:// URIs to <absolute-path> preserving trailing sentence period/URLs/relative paths/prose; fetch failures sanitized; absolute --cli shown by basename; manifest validation: kebab-case source_id, non-empty metadata strings, optional string notes, https-with-valid-hostname (whitespace/control rejected) source_url/download_url, positive non-bool size, unique (source_id, format); help/README document relative --corpus-dir/--cli resolve against cwd and validation/redaction; reviewer cycle 1 PASS with minor regex edges fixed -> cycle 2 PASS (info only: known-root redaction can absorb trailing prose, cosmetic/no leak); verifier: build designcraft-cli up-to-date 18.9s 0.23.0, fetch 14 skipped, measure --json twice byte-identical, 14/14 100% INDD 8/8 IDML 6/6 no errors all rows/pairs match baseline (baseline/manifest untouched), text 14 OK, fake CLI redaction check, path scan clean, layers OK (21), xtask ci not run (docs/script only, known pre-existing free_transform); 4 untracked deliverables only; today 0.88->0.96, 30-day 13.32->13.40; accepted residuals: structural counts only, OS CA fallback, uncommitted tree"
+    },
+    {
+      "id": "INDD-CORPUS",
+      "date": "2026-12-28",
+      "estimate_usd": 0.7,
+      "cap_usd": 2.0,
+      "spent_usd": 0.14,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "test infrastructure only, no compatibility fix; added docs/corpus/indd-idml/{manifest.json,measure.py,README.md,baseline.md}: 8 INDD + 6 IDML from 8 openly licensed sources (6 pairs incl. SimpleIDML BSD-3, WordPress CC0, Penn State Zenodo CC0, WoodWing MIT, Innoboksi CC-BY-SA-4.0, smartwrite MIT; 2 legacy big-endian INDD Neddy v3.0 CC0, BlueSquare v4.0 BSD-3), pinned size/sha256/url/licence evidence, binaries fetched into gitignored corpus/indd-idml (reason documented); measure.py fetch/measure deterministic JSON, counts pages/spreads/stories/items/parent_items/warnings, pass rates, pair deltas; baseline 14/14 = 100% (INDD 8/8, IDML 6/6), no open errors, warnings 4 files (1/2/8/5); pairs 5/6 equal, WordPress delta 0/+2/+1; reviewer PASS (minor README sanitizer wording fixed; latent manifest validation gaps; TLS OS CA fallback acceptable); verifier: cargo build designcraft-cli OK 1m12s, fetch 14 skipped, measure --json twice byte-identical matching baseline, path scan clean, layers OK (21), xtask ci not run (docs/script only, known pre-existing free_transform); untracked deliverables only; plan+verification+state updated; today 0.75->0.88, 30-day 13.18->13.32"
+    },
+    {
+      "id": "MACOS-BASIC-EDITING-RISKS",
+      "date": "2026-12-28",
+      "estimate_usd": 0.35,
+      "cap_usd": 0.75,
+      "spent_usd": 0.12,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "today 0.62 -> 0.73, 30-day 13.06 -> 13.18; attended MACOS-BASIC-EDITING residual risks: paste_text_or_markup refusal wording separated format failure reasons from HTML fallback warnings, direct fallback-availability check (no exact 'clipboard is empty' string match), refusal errors truthful and never 'pasted as text', HTML link warnings dropped on refusal; control_clipboard has_rtf only; BOM strip moved into textimport rtf::import for file import too; UI tests explicit paste text+rtf, plainText+rtf, invalid rtf fallback, cell caret no RTF read; Pages facing-pages spread + multi-page anchor tests; reviewer PASS (info residuals: objects-fallback warning wording, empty-snapshot edge, extension-less BOM sniffing in craft-libs, right-page-only facing coverage); verifier: textimport 101+1, engine cmd::edit 90, UI clipboard 44, pages 69, clippy 3 crates all-targets clean, fmt clean, layers OK (21), git status unchanged; full xtask ci not run (known pre-existing free_transform)"
+    },
+    {
+      "id": "MACOS-BASIC-EDITING",
+      "date": "2026-12-28",
+      "estimate_usd": 1.5,
+      "cap_usd": 3.0,
+      "spent_usd": 0.4,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "today 0.22 -> 0.61, 30-day 12.65 -> 13.05; #348 Paste in Place/object paste targets Pages-panel selected page (paste_target_page + paste_spread; explicit spread wins; spread:null uses selection; parents editing falls back to view; 5 tests incl. red-before); #212 RTF clipboard paste formatting (UI reads text/rtf via craft-platform public.rtf, engine rtf? param on edit.paste/edit.pasteInPlace, import_rtf with BOM strip, HTML table precedence, own/textOnly/cells/plainText gating, warnings on unreadable/empty RTF; engine+UI+textimport tests); #187/#238/#160 context menus and #189 double-click word selection re-verified not reproducible on Apple Silicon (pointer/kittest suites; plan-F1 live probe); reviewer cycle1 FAIL (valid: pasteInPlace explicit rtf forced plain, BOM, spread null, error wording, doc; rejected two false findings with craft-platform evidence) fixed -> cycle2 PASS; verifier: textimport 101, engine cmd::edit 89, ui app::clipboard 40, pages 67, context successors 8+spelling 2+menu 1, double-click ui 1+caret 5+tools 166, clippy 3 crates all-targets clean, fmt clean, layers OK (21); docs gaps/roadmap/parity/ROADMAP updated; full xtask ci not run (known pre-existing free_transform)"
+    },
+    {
+      "id": "MACOS-FONTS-RESIDUALS",
+      "date": "2026-12-28",
+      "estimate_usd": 0.5,
+      "cap_usd": 1.2,
+      "spent_usd": 0.33,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "30-day 12.32 -> 12.65 (today Dec 28 $0.21); resolved MACOS-FONTS-RISKS residuals: fonts_changed Arc stamp + installed Vec snapshot metadata outside locks; VisiblePaths hidden raw set; reload_fonts catalog_gate write across prune/drop; no 8192 stamp cap, ChangeStamp files Option and failed-scan observed stamps (no 2 s loop); font menu meta/preview/Kinds epoch keys; UI fallback SYSTEM_FACES reloadable RwLock + READING guard + GENERATION race + invalidate native-only; Session::font_reload_generation + sync_reloaded_fonts_to + refresh_font_caches_after_reload covers explicit/nested script.run, wasm no-op, repaint via egui_ctx, watching() test guard; review cycle1 FAIL (dead code native, explicit reload stale caches) fixed; cycle2 FAIL (wasm repaint loop, failed-list loop, script.run bypass, repaint, test race) fixed; cycle limit reached then verifier PASS: fonts 124 lib+1 it, engine cmd::fonts 11, ui font_watch 4, font_menu 16+1 ignored, theme 18, pages redraw 1, fmt/clippy lib+all-targets clean, wasm check OK, layers OK (21); live probe auto add detected + manual font.reload {cataloged:3708,changed:[]} + ABC Areal installed; full xtask ci not run (pre-existing free_transform)"
+    },
+    {
+      "id": "MACOS-FONTS-RISKS",
+      "date": "2026-12-27",
+      "estimate_usd": 0.8,
+      "cap_usd": 1.5,
+      "spent_usd": 0.41,
+      "budget_agent": "GO",
+      "result": "PASS",
+      "note": "today 1.48 -> 1.89, 30-day 11.91 -> 12.32; attended MACOS-FONTS-INSTALLED risks: CoreText failure Option preserves platform entries/visibility/new fonts; macOS complete CoreText list hides disabled folder fonts/styles from menus while resolving + visible copy loads first + hidden/unlisted faces dropped on reload without changed; scan_lock + catalog_gate serialization (system_fallback residual); automatic detection: FontDb::fonts_changed/platform_fonts_changed stamps, Session::recompose_after_font_change shared with font.reload, ui-egui font_watch thread 2s/60s wake + DesignApp sync in logic_tick + findFont invalidation, desktop main starts watcher; engine cmd::fonts 11, font_watch 2, designcraft-fonts 124+1, fmt/clippy clean, wasm check OK, layers OK (21); live desktop probe auto add/remove without reload + ABC Areal user font still installed + manual font.reload {cataloged:3707,changed:[]}; reviewer cycle 1 FAIL major mixed-family hidden styles + minors fixed, cycle 2 PASS; full xtask ci not run (pre-existing free_transform)"
+    },
+    {
+      "id": "MACOS-FONTS-INSTALLED",
+      "date": "2026-12-27",
+      "estimate_usd": 0.4,
+      "cap_usd": 3.0,
+      "spent_usd": 0.18,
+      "budget_agent": "GO",
+      "result": "PASS",
+      "note": "today 1.30 -> 1.48, 30-day 11.72 -> 11.91; verified macOS 27.3.1 M1: ~/Library/Fonts font ABC Areal resolved/installed + embedded in PDF, desktop font menu lists Avenir/Avenir Next, live font.reload add/edit/remove via CRAFT_FONT_STORE works; fixed reload_fonts (fonts/system.rs) dropping installed faces whose path leaves the rescan catalog (CoreText/font-manager deactivation) while changed stays stamp-changed/missing (contract unchanged); tests sysfonts reloading_lets_go_of_fonts_the_platform_no_longer_lists (red before: has_family true) + macos_user_font_folder_fonts_are_found_and_reload_reads_changes; font.reload spec/commands.md updated; docs gaps/typography-parity/target-app-parity/ROADMAP; reviewer PASS, minors addressed; verifier: designcraft-fonts 119 lib + 1 it, engine cmd::fonts 10, fmt/clippy clean, xtask layers OK (21); full xtask ci not run (known pre-existing free_transform failure)"
+    },
+    {
+      "id": "STYLE-EDIT-RELIABILITY",
+      "date": "2026-12-27",
+      "estimate_usd": 1.5,
+      "cap_usd": 3.0,
+      "spent_usd": 0.53,
+      "budget_agent": "GO",
+      "result": "PASS",
+      "note": "today 0.76 -> 1.29, 30-day 11.18 -> 11.71; #289 caret typing format survives style redefine: TypingFormat::after_redefine (typed CharProps/CharAttrs comparison) + chosen_style (format.rs), live_typing_format pub(crate), redefine captures pending format, clears absorbed attrs/adds cleared keys, keeps explicit style/masked attrs/clear_inherited (paragraph.rs + 5 tests red->green); #169 panel edit/delete verified end-to-end, 8 panel tests in panels/styles.rs incl context-menu Edit/Delete through OK (no production defect); reviewer cycles: cycle1 FAIL heuristic fixed, cycle2 only test font flake fixed with showFontNamesInEnglish; risks attended: typed comparison, context-menu confirm journeys, docs gaps/roadmap/parity + ROADMAP updated, full xtask ci run; verifier: cmd::style 89, cmd::text::format 26, cmd::text::caret 18, panels::styles::tests 32, style_forms::tests 36, fmt clean, clippy engine+ui-egui all-targets clean, xtask layers OK (21); xtask ci fails only known pre-existing tests::free_transform_scales_... (engine 2302 passed, 1 failed, 2 ignored; fmt/pdf-deps/clippy ok, later steps skipped)"
+    },
+    {
+      "id": "TOC-REGRESS-RISKS",
+      "date": "2026-12-27",
+      "estimate_usd": 0.08,
+      "cap_usd": 0.15,
+      "spent_usd": 0.04,
+      "budget_agent": "GO",
+      "result": "PASS",
+      "note": "today 0.40 -> 0.44, 30-day 10.83 -> 10.86; addressed TOC-REGRESS residual risks test-only (crates/engine/src/cmd/toc.rs +189 lines): TempDir lives through post-reopen toc.update, Dots separatorStyle + Folio/Dots CharacterStyle defs in snapshot, styled runs asserted initial/reopen/update, full after.runs vs expected (Alpha->Changed) + title/separator post-update; reviewer PASS, fmt clean, cmd::toc::tests 13 passed, clippy all-targets clean, layers OK (21); full xtask ci not run (known pre-existing free_transform)"
+    },
+    {
+      "id": "TOC-REGRESS",
+      "date": "2026-12-27",
+      "estimate_usd": 0.12,
+      "cap_usd": 0.2,
+      "spent_usd": 0.13,
+      "budget_agent": "GO",
+      "result": "PASS",
+      "note": "today 0.27 -> 0.40, 30-day 10.68 -> 10.83; no bug reproduced (headless probe passed: native generate/save/reopen/update keeps entries, TOC/TocStyle settings, paragraph and character styles); added test-only regression test + helpers in crates/engine/src/cmd/toc.rs (+171 lines, wasm-gated): document_toc_entries_and_styles_survive_native_save_reopen_and_update; reviewer PASS twice (after clippy complexity refactor); gates: fmt clean, cmd::toc::tests 13 passed, clippy engine all-targets clean, layers OK (21); full xtask ci not run (known pre-existing free_transform failure); tracker: no macos-labelled TOC issues"
+    },
+    {
+      "id": "MACOS-GPU-STARTUP",
+      "date": "2026-12-27",
+      "estimate_usd": 0.3,
+      "cap_usd": 0.5,
+      "spent_usd": 0.15,
+      "budget_agent": "GO",
+      "result": "PASS_WITH_PREEXISTING_CI_FAILURE",
+      "note": "today 0.11 -> 0.26, 30-day 10.53 -> 10.68; triage #90/#273/#220/#192/#166/#334/#167 on macOS 27.3.1 Apple M1: desktop launch Metal OK, --gpu-skip/Metal:Apple M1 fails with logged actionable error exit 1, stale gpu.json trying=metal recovers; #90 live headless Chromium 1255 WebGL2 context loss and WebGPU device destroy both show alertdialog + hide/inert canvas + Save a Copy download valid .designcraft zip; fixes: in_graphics_stack matches egui-wgpu git checkout dir (gpu.rs:700) + test paths (tests.rs:555-565), web.rs:79 uses RenderState::set_device_lost_callback; reviewer cycle 1 FAIL major fixed then PASS; gates: designcraft 138 (gpu 46), designcraft-web 11 (graphics 4), fmt clean, clippy designcraft+designcraft-web clean, layers OK (21); xtask ci fails only known pre-existing engine free_transform test (2296 passed, 1 failed, 2 ignored)"
+    },
+    {
+      "id": "ALPHA-THREADING-RISKS",
+      "date": "2026-12-27",
+      "estimate_usd": 0.15,
+      "cap_usd": 0.25,
+      "spent_usd": 0.04,
+      "budget_agent": "GO",
+      "result": "PASS_WITH_PREEXISTING_CI_FAILURE",
+      "note": "30-day 10.46 -> 10.50 (today rolled over to 0.08 on Dec 27); per-story provenance (PageId,StoryId) + test red 2 vs 3 -> green; IDML conservative documented; docs/gaps.md gap 0 Done + ROADMAP line; reviewer PASS; primary_reflow 11, book 63 (scenario_c 1), place_text 52, reflow_tests 7, prefs 13, thread 40, doc 294, format 39, layers OK; xtask ci fails only known pre-existing free_transform (2296 passed, 1 failed, 2 ignored); tracker/commit pending operator"
+    },
+    {
+      "id": "ALPHA-THREADING",
+      "date": "2026-12-26",
+      "estimate_usd": 0.35,
+      "cap_usd": 0.5,
+      "spent_usd": 0.22,
+      "budget_agent": "GO",
+      "result": "PASS_WITH_PREEXISTING_CI_FAILURE",
+      "note": "today 1.07 -> 1.29, 30-day 10.20 -> 10.41; #3407 reflow pruning fix: DocSettings.reflow_added_pages (serialized when non-empty), delete_pages cleanup, add_flow_pages marking, smart_reflow prunes only marked pages + early return, document.preferences preserves set; 3 new tests red->green (setup pages 8 vs 1, preferences 3 vs 1, save/reopen 3 vs 1); review cycle 1 FAIL prefs reset fixed, cycle 2 PASS + persistence PASS; primary_reflow 10, book toc 63, place_text 52, reflow_tests 7, prefs 13, thread 40, doc 294, format 39, layers OK; xtask ci test step fails only known pre-existing free_transform (engine 2296 passed, 1 failed, 2 ignored)"
+    },
+    {
+      "id": "TABS-REORDER-LIMITS",
+      "date": "2026-12-26",
+      "estimate_usd": 0.35,
+      "cap_usd": 0.6,
+      "spent_usd": 0.24,
+      "budget_agent": "GO",
+      "result": "PASS_AFTER_FIX",
+      "note": "today 0.80 -> 1.07, 30-day 9.92 -> 10.19 (concurrent SHARE-ISSUES took 0.03 of today); pasteboard refresh in swap_active, keyboard reorder commands (Cmd+Alt+Left/Right), focus/IME tests, on-screen manual verify; re-review blocker (close/quit save of dirty detached doc saved wrong doc) fixed by erroring detached file.activate + reattach before close/quit save; residual: quit detached-save path only covered by mirroring close path, menu bar/global shortcuts act on main doc while detached window focused (documented)"
+    },
+    {
+      "id": "SHARE-ISSUES",
+      "date": "2026-12-26",
+      "estimate_usd": 0.1,
+      "cap_usd": 0.2,
+      "spent_usd": 0.04,
+      "budget_agent": "not-run",
+      "result": "PASS",
+      "note": "30-day 9.92 -> 9.96, today 0.80 -> 0.83 at close (`opencode stats --cost`); fork JesusBauza/designcraft + branches pushed; PRs #5066 #5067 #5068; comments #1620/#201; per-branch tests pass"
+    },
+    {
+      "id": "TABS-REORDER",
+      "date": "2026-12-26",
+      "estimate_usd": 0.25,
+      "cap_usd": 0.3,
+      "spent_usd": 0.3,
+      "budget_agent": "GO",
+      "result": "PASS_AFTER_FIX",
+      "note": "today 0.50 -> 0.80 (delta ~0.30); 30-day 9.63 -> 9.92; review cycle FAIL (detached window focus blocker, detached activation major) then fixed; targeted tests, clippy, fmt, layers pass; full ci not run"
+    },
+    {
+      "id": "AUTOFLOW-PRIMARY",
+      "date": "2026-12-26",
+      "estimate_usd": 0.15,
+      "cap_usd": 0.3,
+      "spent_usd": 0.14,
+      "budget_agent": "WARN",
+      "result": "PASS_WITH_CAVEAT",
+      "note": "today 0.32 -> 0.46, 30-day 9.45 -> 9.59 (budget check at 9.33/0.20, delta incl concurrent PARENT CI follow-up 0.26); fix + 4 tests pass; xtask ci fails only on pre-existing unrelated free_transform 45-degree test (crates/engine/src/tests.rs:2686)"
+    },
+    {
+      "id": "MACOS-CLIPBOARD-VERIFY",
+      "date": "2026-12-26",
+      "estimate_usd": 0.1,
+      "cap_usd": 0.2,
+      "spent_usd": 0.1,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "spent_usd corrected to `opencode stats --cost --days 30` (9.24); today total 0.12, session delta ~0.10"
+    },
+    {
+      "id": "PARENT-PAGES-REGRESS",
+      "date": "2026-12-26",
+      "estimate_usd": 0.1,
+      "cap_usd": 0.2,
+      "spent_usd": 0.09,
+      "budget_agent": "WARN",
+      "result": "PASS",
+      "note": "today total 0.19 after task (0.12 at budget check, session delta ~0.07-0.09); 30-day total 9.31 (spent_usd set to stats)"
+    }
+  ]
+}

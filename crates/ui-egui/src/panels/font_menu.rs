@@ -66,7 +66,8 @@ fn regular(styles: &[String]) -> String {
 }
 
 fn meta(ui: &Ui, fonts: &designcraft_fonts::ScopedFonts<'_>, scope: u32, family: &str) -> FamilyMeta {
-    let key = egui::Id::unique(("font_meta", family, scope));
+    let epoch = crate::font_watch::reloaded_epoch();
+    let key = egui::Id::unique(("font_meta", family, scope, epoch));
     if let Some(m) = ui.data(|d| d.get_temp::<FamilyMeta>(key)) {
         return m;
     }
@@ -85,6 +86,7 @@ fn meta(ui: &Ui, fonts: &designcraft_fonts::ScopedFonts<'_>, scope: u32, family:
 #[derive(Default)]
 struct Kinds {
     scope: Option<u32>,
+    epoch: u64,
     of: std::collections::HashMap<String, (FaceKind, bool)>,
     done: bool,
 }
@@ -106,21 +108,22 @@ fn family_kind(fonts: &designcraft_fonts::ScopedFonts<'static>, family: &str) ->
 /// The families' kinds, starting to read them the first time they're needed for `scope`.
 fn kinds(ctx: &egui::Context, fonts: &designcraft_fonts::ScopedFonts<'static>, scope: u32) -> SharedKinds {
     let shared: SharedKinds = ctx.data_mut(|d| d.get_temp_mut_or_default::<SharedKinds>(egui::Id::unique("font_kinds")).clone());
+    let epoch = crate::font_watch::reloaded_epoch();
     let start = {
         let mut k = lock(&shared);
-        let start = k.scope != Some(scope);
+        let start = k.scope != Some(scope) || k.epoch != epoch;
         if start {
-            *k = Kinds { scope: Some(scope), ..Default::default() };
+            *k = Kinds { scope: Some(scope), epoch, ..Default::default() };
         }
         start
     };
     if start {
         let (job_ctx, job_kinds, job_fonts) = (ctx.clone(), shared.clone(), fonts.clone());
-        let job = move || read_kinds(&job_ctx, &job_kinds, &job_fonts, scope);
+        let job = move || read_kinds(&job_ctx, &job_kinds, &job_fonts, scope, epoch);
         #[cfg(not(target_arch = "wasm32"))]
         if std::thread::Builder::new().name("font-kinds".into()).spawn(job).is_err() {
             // No thread to spare: read them here.
-            read_kinds(ctx, &shared, fonts, scope);
+            read_kinds(ctx, &shared, fonts, scope, epoch);
         }
         // The web has no threads, and only its few bundled fonts.
         #[cfg(target_arch = "wasm32")]
@@ -129,12 +132,12 @@ fn kinds(ctx: &egui::Context, fonts: &designcraft_fonts::ScopedFonts<'static>, s
     shared
 }
 
-fn read_kinds(ctx: &egui::Context, shared: &SharedKinds, fonts: &designcraft_fonts::ScopedFonts<'static>, scope: u32) {
+fn read_kinds(ctx: &egui::Context, shared: &SharedKinds, fonts: &designcraft_fonts::ScopedFonts<'static>, scope: u32, epoch: u64) {
     for chunk in fonts.families().chunks(64) {
         let read: Vec<(String, (FaceKind, bool))> = chunk.iter().map(|f| (f.clone(), family_kind(fonts, f))).collect();
         let mut k = lock(shared);
-        // Another document's fonts were asked for since.
-        if k.scope != Some(scope) {
+        // Another document's fonts were asked for since, or the fonts reloaded.
+        if k.scope != Some(scope) || k.epoch != epoch {
             return;
         }
         k.of.extend(read);
@@ -142,7 +145,7 @@ fn read_kinds(ctx: &egui::Context, shared: &SharedKinds, fonts: &designcraft_fon
         ctx.request_repaint();
     }
     let mut k = lock(shared);
-    if k.scope == Some(scope) {
+    if k.scope == Some(scope) && k.epoch == epoch {
         k.done = true;
     }
     drop(k);
@@ -228,7 +231,8 @@ fn preview(
 ) -> egui::TextureHandle {
     let ppp = ui.ctx().pixels_per_point();
     let px = (size * ppp).round() as u32;
-    let key = egui::Id::unique(("font_preview", family, style, scope, text, px, color.to_array()));
+    let epoch = crate::font_watch::reloaded_epoch();
+    let key = egui::Id::unique(("font_preview", family, style, scope, text, px, color.to_array(), epoch));
     let cache_id = egui::Id::unique("font_previews");
     if let Some(t) = ui.data_mut(|d| d.get_temp_mut_or_default::<Previews>(cache_id).get(key)) {
         return t;

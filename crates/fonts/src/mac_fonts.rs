@@ -14,15 +14,15 @@ use std::path::PathBuf;
 const MAX_FONTS: usize = 1 << 16;
 
 /// The files of the fonts available to the process as CoreText lists them now, fonts registered
-/// since the last call included. A file holding several faces is listed once per face.
-pub(crate) fn available_font_files() -> Vec<PathBuf> {
+/// since the last call included. A file holding several faces is listed once per face. `None`
+/// when CoreText gives no collection or fails (a transient failure, not an empty font list): the
+/// scan keeps the previous platform-listed entries then.
+pub(crate) fn available_font_files() -> Option<Vec<PathBuf>> {
     // `core-text` asserts that each attribute has the type CoreText documents; should one not, the
-    // scan goes on with the font folders alone.
+    // scan keeps what it had rather than treating the panic as an empty list.
     std::panic::catch_unwind(|| {
-        let Some(descriptors) = core_text::font_collection::create_for_all_families().get_descriptors() else {
-            return Vec::new();
-        };
-        descriptors.iter().take(MAX_FONTS).filter_map(|d| d.font_path()).collect()
+        let descriptors = core_text::font_collection::create_for_all_families().get_descriptors()?;
+        Some(descriptors.iter().take(MAX_FONTS).filter_map(|d| d.font_path()).collect())
     })
-    .unwrap_or_default()
+    .unwrap_or(None)
 }

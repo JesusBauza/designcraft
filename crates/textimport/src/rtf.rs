@@ -63,6 +63,7 @@ fn append_para(story: &mut Story, para: &craft_rtf::Para, separate: bool) {
 }
 
 pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let doc = craft_rtf::read(bytes).map_err(|_| ImportError::Corrupt("not an RTF file".into()))?;
     let mut story = Story::new(StoryId(0));
     let mut paragraph_count = 0;

@@ -22,12 +22,67 @@ impl DesignApp {
         }
     }
 
+    /// Compose the open documents again after the font watcher reloaded fonts (the epoch moved):
+    /// find/replace font invalidation matches `font.reload`'s command path. Also notices a
+    /// `font.reload` run inside the session (`script.run` or another engine path), which bumped
+    /// the session's reload generation without passing through [`DesignApp::run`].
+    pub(crate) fn sync_reloaded_fonts_to(&mut self, epoch: u64, ctx: &egui::Context) {
+        if epoch != self.fonts_reload_epoch {
+            self.fonts_reload_epoch = epoch;
+            self.session.recompose_after_font_change();
+            self.fonts_session_generation = self.session.font_reload_generation();
+            // Re-read the installed UI fallback faces; the existing retry installs them again.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::theme::invalidate_installed_ui_fonts();
+                self.fonts_system = false;
+            }
+            if let Some(dialog) = self.ui.dialog.as_mut().filter(|d| d.id == "findFont") {
+                dialog.fields.remove("_fonts");
+            }
+            ctx.request_repaint();
+        }
+        if self.session.font_reload_generation() != self.fonts_session_generation {
+            self.refresh_font_caches_after_reload();
+            ctx.request_repaint();
+        }
+    }
+
+    /// Refresh the UI font caches after a successful explicit `font.reload` or a nested engine
+    /// reload: record the session's reload generation and, on the desktop, advance the reload
+    /// epoch and drop the installed UI fallback faces so `update_fonts` re-reads and reinstalls
+    /// them on the 250 ms retry. On the web the epoch stays 0 and the fallback faces are computed
+    /// synchronously, so only the session generation is recorded.
+    pub(crate) fn refresh_font_caches_after_reload(&mut self) {
+        self.fonts_session_generation = self.session.font_reload_generation();
+        // On the web the epoch stays 0 and the fallback faces are computed synchronously.
+        let epoch = crate::font_watch::note_font_reload();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fonts_reload_epoch = epoch;
+            crate::theme::invalidate_installed_ui_fonts();
+            self.fonts_system = false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = epoch;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
     /// Work whose identity is a consumed queue item, revision or deadline.
     pub(super) fn logic_tick(&mut self, ctx: &egui::Context) {
         self.update_screenshot_epoch(ctx);
         // A linked image loaded in the background (to draw it): text wraps around its outline.
         self.session.refresh_outlines_after_image_loads();
         self.drain_control(ctx);
+        if crate::font_watch::watching() {
+            let epoch = crate::font_watch::reloaded_epoch();
+            self.sync_reloaded_fonts_to(epoch, ctx);
+        } else if self.session.font_reload_generation() != self.fonts_session_generation {
+            let epoch = self.fonts_reload_epoch;
+            self.sync_reloaded_fonts_to(epoch, ctx);
+        }
         updates_ui::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_copy();
@@ -250,7 +305,8 @@ impl DesignApp {
         } else {
             self.switch_pane(0);
             // With a second window, the main one takes the focus back when clicked.
-            if !self.second_window || (ui.input(|i| i.pointer.any_pressed()) && ui.ui_contains_pointer()) {
+            let other_window = self.second_window || self.detached.is_some();
+            if !other_window || (ui.input(|i| i.pointer.any_pressed()) && ui.ui_contains_pointer()) {
                 self.focus_pane = 0;
             }
             canvas::show(self, ui);

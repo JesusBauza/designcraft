@@ -38,6 +38,55 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
+/// `p` canonicalized, or as written when it can't be (gone, unreadable).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn canonical_or_raw(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The paths visible in the font menus when the platform's complete font list filters the scan.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(super) struct VisiblePaths {
+    /// The canonical paths the platform's complete list names.
+    pub(super) canonical: std::collections::HashSet<std::path::PathBuf>,
+    /// Every catalog path whose entry is marked visible (folder-walk raw paths and platform-listed
+    /// paths), so a loaded face on one needs no canonicalize syscall.
+    pub(super) raw: std::collections::HashSet<std::path::PathBuf>,
+    /// Every catalog path whose entry is marked hidden (known paths kept hidden by a failed list
+    /// included), so a loaded hidden face needs no canonicalize syscall either.
+    pub(super) hidden: std::collections::HashSet<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VisiblePaths {
+    /// Is `p` one of the visible paths? Checks the raw visible and hidden catalog paths first,
+    /// then canonicalizes `p` (falling back to it as written).
+    pub(super) fn contains(&self, p: &std::path::Path) -> bool {
+        if self.raw.contains(p) {
+            return true;
+        }
+        if self.hidden.contains(p) {
+            return false;
+        }
+        self.canonical.contains(&canonical_or_raw(p))
+    }
+}
+
+/// What the last scan saw on disk, compared cheaply by [`FontDb::fonts_changed`] and
+/// [`FontDb::platform_fonts_changed`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(super) struct ChangeStamp {
+    /// Every directory the walk visited (missing configured folders too) and its modified time.
+    pub(super) dirs: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+    /// Every cataloged file and its stamp (`None` when the file is missing, so its appearance is
+    /// noticed).
+    pub(super) files: Vec<(std::path::PathBuf, Option<FileStamp>)>,
+    /// Sorted, deduplicated platform list of the last successful scan; `None` before one.
+    pub(super) platform: Option<Vec<std::path::PathBuf>>,
+}
+
 /// The code points any face of a font file maps, as sorted inclusive ranges.
 #[cfg(not(target_arch = "wasm32"))]
 fn coverage_ranges(data: &[u8]) -> Vec<(u32, u32)> {
@@ -113,6 +162,10 @@ pub(super) struct CatalogEntry {
     pub(super) native: Option<String>,
     pub(super) aliases: Vec<String>,
     pub(super) postscript: Option<String>,
+    /// Added from the platform's list outside the folder walk (kept on a list failure).
+    pub(super) platform: bool,
+    /// Listed in the platform's complete visible set (or nothing is filtered).
+    pub(super) visible: bool,
 }
 
 /// What the scan reads of one face in a font file: its names and font menu group.
@@ -270,14 +323,21 @@ pub(super) fn font_dirs_in(env: &craft_font_catalog::FontEnv, host_data_home: Op
 }
 
 #[cfg(windows)]
-pub(super) fn platform_font_files() -> Vec<std::path::PathBuf> {
+pub(super) fn platform_font_files() -> Option<Vec<std::path::PathBuf>> {
     // Asked again on every scan, so a rescan finds fonts a font service loaded since.
-    craft_font_catalog::listed_font_files(true)
+    Some(craft_font_catalog::listed_font_files(true))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub(super) fn platform_font_files() -> Vec<std::path::PathBuf> {
-    Vec::new()
+pub(super) fn platform_font_files() -> Option<Vec<std::path::PathBuf>> {
+    Some(Vec::new())
+}
+
+/// Is a successful, non-empty platform list the complete list of visible fonts, filtering the
+/// catalog (macOS CoreText, where Font Book-disabled fonts are absent)? No elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_list_is_complete() -> bool {
+    cfg!(target_os = "macos")
 }
 
 /// The files in `listed` that aren't in `scanned` (canonical paths), each once and added to
@@ -296,6 +356,36 @@ fn unscanned_font_files(
             canonical.is_file() && !skipped.iter().any(|s| canonical.starts_with(s)) && scanned.insert(canonical)
         })
         .collect()
+}
+
+/// Sort candidate font paths so visible ones come first, then by [`by_precedence`]; duplicates
+/// removed. With nothing filtered (`visible` is `None`) the order is [`by_precedence`] alone.
+#[cfg(not(target_arch = "wasm32"))]
+fn visible_first(paths: Vec<std::path::PathBuf>, visible: Option<&VisiblePaths>) -> Vec<std::path::PathBuf> {
+    let mut keyed: Vec<(bool, std::path::PathBuf)> = paths.into_iter().map(|p| (visible.is_none_or(|set| set.contains(&p)), p)).collect();
+    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| by_precedence(&a.1, &b.1)));
+    keyed.dedup_by(|a, b| a.1 == b.1);
+    keyed.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A catalog entry's identity, so a failed list's preserved platform entries don't duplicate a
+/// folder-walk entry.
+#[cfg(not(target_arch = "wasm32"))]
+fn entry_key(e: &CatalogEntry) -> (std::path::PathBuf, String, String) {
+    (canonical_or_raw(&e.path), e.family.to_lowercase(), e.style.to_lowercase())
+}
+
+/// Record a directory the walk visits with its modified time (none when missing), once.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_dir(
+    dirs: &mut Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    d: &std::path::Path,
+) {
+    if seen.insert(d.to_path_buf()) {
+        let modified = std::fs::metadata(d).ok().and_then(|m| m.modified().ok());
+        dirs.push((d.to_path_buf(), modified));
+    }
 }
 
 impl FontDb {
@@ -347,6 +437,14 @@ impl FontDb {
     /// Returns the number of faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
+        let _scan = self.scan_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.load_system_fonts_locked()
+    }
+
+    /// [`FontDb::load_system_fonts`] under the caller's `scan_lock`: scans and resets fallback
+    /// state (never takes `scan_lock` itself).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_system_fonts_locked(&self) -> usize {
         // The first scan, or a rescan once it is done (never both at once).
         let mut first = None;
         self.cataloged.get_or_init(|| first = Some(self.scan_font_dirs()));
@@ -367,26 +465,53 @@ impl FontDb {
 
     /// Fonts installed, changed or removed since they were read (#328): scan the font folders
     /// again (see [`FontDb::load_system_fonts`]), then let go of the shared faces whose installed
-    /// file changed (length or modification time) or is gone, so the next lookup reads the file as
-    /// it is now, or finds the font missing. What was composed with the old faces must be composed
-    /// again. Faces are never freed (see [`FaceRef`]): each reload of a changed file keeps the old
-    /// copy. Bundled, added and document fonts are left alone. Nothing to do on wasm.
+    /// file changed (length or modification time), is gone, is no longer listed by the scan or
+    /// its catalog (a font manager that deactivated a font outside the font folders), or is not
+    /// visible in the platform's complete list (Font Book-disabled), so the next lookup reads the
+    /// file as it is now, or finds the font missing. What was composed with the old faces must be
+    /// composed again. Faces are never freed (see [`FaceRef`]): each reload of a changed file
+    /// keeps the old copy. Bundled, added and document fonts are left alone. Nothing to do on
+    /// wasm.
     pub fn reload_fonts(&self) -> ReloadedFonts {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _scan = self.scan_lock.lock().unwrap_or_else(PoisonError::into_inner);
             // Rescan first: a lookup after the faces are dropped finds the new files.
-            let cataloged = self.load_system_fonts();
-            let changed: Vec<std::path::PathBuf> = {
+            let cataloged = self.load_system_fonts_locked();
+            // Held across the post-scan snapshots and the stale-face prune: the scan has published
+            // its catalog, and a lookup that snapshotted the old one (holding the read gate) must
+            // finish inserting its faces before we drop stale faces or it could reinsert one we
+            // just dropped. Not held across `load_system_fonts_locked` (the scan takes the gate
+            // itself); `system_fallback`'s old-catalog snapshot remains documented there.
+            let _gate = self.catalog_gate.write().unwrap_or_else(PoisonError::into_inner);
+            // Read the catalog outside the `installed_files` lock: `read_catalog` may scan.
+            let catalog_paths: std::collections::HashSet<std::path::PathBuf> = {
+                let cat = self.read_catalog();
+                cat.iter().map(|c| c.path.clone()).collect()
+            };
+            let visible = self.visible_paths.read().unwrap_or_else(PoisonError::into_inner).clone();
+            let (changed, unlisted, hidden): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) = {
                 let mut files = self.installed_files.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut changed: Vec<_> = files.iter().filter(|(p, stamp)| file_stamp(p).as_ref() != Some(*stamp)).map(|(p, _)| p.clone()).collect();
                 changed.sort();
                 for p in &changed {
                     files.remove(p);
                 }
-                changed
+                let mut unlisted: Vec<_> = files.keys().filter(|p| !catalog_paths.contains(*p)).cloned().collect();
+                unlisted.sort();
+                for p in &unlisted {
+                    files.remove(p);
+                }
+                let mut hidden: Vec<_> = files.keys().filter(|p| visible.as_ref().is_some_and(|set| !set.contains(p.as_path()))).cloned().collect();
+                hidden.sort();
+                for p in &hidden {
+                    files.remove(p);
+                }
+                (changed, unlisted, hidden)
             };
-            if !changed.is_empty() {
-                let stale = |f: &FontFace| matches!(&f.source, FontSource::Installed(p) if changed.contains(p));
+            if !changed.is_empty() || !unlisted.is_empty() || !hidden.is_empty() {
+                let stale_paths: std::collections::HashSet<std::path::PathBuf> = changed.iter().chain(&unlisted).chain(&hidden).cloned().collect();
+                let stale = |f: &FontFace| matches!(&f.source, FontSource::Installed(p) if stale_paths.contains(p));
                 let mut dropped = std::collections::HashSet::new();
                 self.faces.write().unwrap_or_else(PoisonError::into_inner).retain(|f| {
                     let keep = !stale(f);
@@ -397,12 +522,75 @@ impl FontDb {
                 });
                 self.instances.write().unwrap_or_else(PoisonError::into_inner).retain(|(base, _), f| !dropped.contains(base) && !stale(f));
                 self.outlines.lock().unwrap_or_else(PoisonError::into_inner).retain(|(face, _), _| !dropped.contains(face));
-                log::debug!("reloading {} changed font files ({} faces)", changed.len(), dropped.len());
+                log::debug!(
+                    "reloading {} changed font files, {} no longer listed, {} not visible ({} faces)",
+                    changed.len(),
+                    unlisted.len(),
+                    hidden.len(),
+                    dropped.len()
+                );
             }
             ReloadedFonts { cataloged, changed }
         }
         #[cfg(target_arch = "wasm32")]
         ReloadedFonts::default()
+    }
+
+    /// Cheap metadata check for automatic reloads: has anything the last system font scan saw
+    /// changed on disk since? False before the first scan (always false on wasm). Compares the
+    /// scanned folders' modification times, the cataloged files' stamps and the loaded installed
+    /// files' stamps; reads metadata only.
+    pub fn fonts_changed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Copy the snapshots under the locks; read metadata outside them.
+            let stamp = self.change_stamp.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let Some(stamp) = stamp else { return false };
+            let installed: Vec<(std::path::PathBuf, FileStamp)> = {
+                let installed = self.installed_files.lock().unwrap_or_else(PoisonError::into_inner);
+                installed.iter().map(|(p, seen)| (p.clone(), *seen)).collect()
+            };
+            for (d, modified) in &stamp.dirs {
+                let now = std::fs::metadata(d).ok().and_then(|m| m.modified().ok());
+                if now != *modified {
+                    return true;
+                }
+            }
+            for (p, seen) in &stamp.files {
+                if file_stamp(p) != *seen {
+                    return true;
+                }
+            }
+            installed.iter().any(|(p, seen)| file_stamp(p).as_ref() != Some(seen))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Cheap check for automatic reloads: does the platform's font list differ from the last
+    /// successful scan's? False before the first scan and when the lister fails now (a failure is
+    /// not a change); true when the sorted, deduplicated list differs. When the last scan's list
+    /// failed (nothing recorded), any non-empty successful list is a change so the watcher
+    /// recovers the platform-listed fonts; an empty list is not. Always false on wasm.
+    pub fn platform_fonts_changed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut current) = (self.font_files)() else { return false };
+            current.sort();
+            current.dedup();
+            let stamp = self.change_stamp.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let Some(stamp) = stamp else { return false };
+            match &stamp.platform {
+                Some(recorded) => current.as_slice() != recorded.as_slice(),
+                None => !current.is_empty(),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Read an installed font file, noting its length and modification time as they were before
@@ -423,7 +611,11 @@ impl FontDb {
         let mut visited = std::collections::HashSet::new();
         // The font files read, by canonical path, so the platform's list adds only the others.
         let mut scanned = std::collections::HashSet::new();
+        // Every folder the walk visits (missing configured ones too), for change detection.
+        let mut dirs: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+        let mut dirs_seen = std::collections::HashSet::new();
         while let Some(d) = stack.pop() {
+            record_dir(&mut dirs, &mut dirs_seen, &d);
             if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
                 continue;
             }
@@ -454,44 +646,159 @@ impl FontDb {
                         native: f.native,
                         aliases: f.aliases,
                         postscript: f.postscript,
+                        platform: false,
+                        visible: true,
                     });
                 }
             }
         }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        dirs.dedup_by(|a, b| a.0 == b.0);
         // Font services name their files as they like (no extension, say): the face names read
         // decide what is a font.
         // The `.staging` folders the walk skipped are not installed fonts either, whoever lists them.
         let staging: Vec<_> = self.font_dirs.iter().filter_map(|d| std::fs::canonicalize(d.join(".staging")).ok()).collect();
-        for p in unscanned_font_files((self.font_files)(), &mut scanned, &staging) {
-            for f in file_face_names(&p) {
-                found.push(CatalogEntry {
-                    family: f.family,
-                    style: f.style,
-                    wws: f.wws,
-                    path: p.clone(),
-                    group: f.group,
-                    native: f.native,
-                    aliases: f.aliases,
-                    postscript: f.postscript,
-                });
+        let platform_list = (self.font_files)();
+        // What the visible-path publication does: `Some(Some(paths))` filters to the set,
+        // `Some(None)` clears filtering, `None` (a failed list) keeps/adjusts what was there.
+        let mut publish_visible: Option<Option<Arc<VisiblePaths>>> = None;
+        match &platform_list {
+            Some(list) => {
+                let canonical = if platform_list_is_complete() && !list.is_empty() {
+                    let canonical: std::collections::HashSet<std::path::PathBuf> =
+                        list.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+                    for e in &mut found {
+                        e.visible = canonical.contains(&canonical_or_raw(&e.path));
+                    }
+                    Some(canonical)
+                } else {
+                    publish_visible = Some(None);
+                    None
+                };
+                for p in unscanned_font_files(list.clone(), &mut scanned, &staging) {
+                    for f in file_face_names(&p) {
+                        found.push(CatalogEntry {
+                            family: f.family,
+                            style: f.style,
+                            wws: f.wws,
+                            path: p.clone(),
+                            group: f.group,
+                            native: f.native,
+                            aliases: f.aliases,
+                            postscript: f.postscript,
+                            platform: true,
+                            visible: true,
+                        });
+                    }
+                }
+                if let Some(canonical) = canonical {
+                    let raw = found.iter().filter(|e| e.visible).map(|e| e.path.clone()).collect();
+                    let hidden = found.iter().filter(|e| !e.visible).map(|e| e.path.clone()).collect();
+                    publish_visible = Some(Some(Arc::new(VisiblePaths { canonical, raw, hidden })));
+                }
+            }
+            None => {
+                // The platform list failed (a transient failure, say CoreText's): the previous
+                // platform-listed entries, visibility set and platform signature are preserved
+                // below, so no font is dropped or hidden by the failure.
             }
         }
-        let n = found.len();
+        // The signature of a successful list (sorted, deduplicated); a failed list keeps the
+        // previous signature.
+        let platform_signature = platform_list.as_ref().map(|list| {
+            let mut sorted = list.clone();
+            sorted.sort();
+            sorted.dedup();
+            sorted
+        });
+        // Publish under the gate: lookups holding the read gate may be reading files from the old
+        // catalog, and must finish inserting before the reload drops faces.
+        let n;
+        {
+            let _gate = self.catalog_gate.write().unwrap_or_else(PoisonError::into_inner);
+            if platform_list.is_none() {
+                let (old_platform, known_paths): (Vec<CatalogEntry>, std::collections::HashSet<std::path::PathBuf>) = {
+                    let old = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+                    (old.iter().filter(|e| e.platform).cloned().collect(), old.iter().map(|c| c.path.clone()).collect())
+                };
+                // Known paths keep the previous hidden/visible state from the old set; entries for
+                // paths installed during the failure stay visible.
+                let old_visible = self.visible_paths.read().unwrap_or_else(PoisonError::into_inner).clone();
+                if let Some(old) = old_visible.as_ref() {
+                    for e in &mut found {
+                        if known_paths.contains(&e.path) {
+                            e.visible = old.contains(&e.path);
+                        }
+                    }
+                }
+                let mut keys: std::collections::HashSet<_> = found.iter().map(entry_key).collect();
+                for e in old_platform {
+                    if keys.insert(entry_key(&e)) {
+                        found.push(e);
+                    }
+                }
+                publish_visible = Some(match old_visible {
+                    Some(old) => {
+                        // Rebuild the raw visible and hidden sets for the catalog's entries (new
+                        // ones included), keeping the previous hidden/visible state.
+                        let mut raw = std::collections::HashSet::new();
+                        let mut hidden = std::collections::HashSet::new();
+                        let mut canonical = old.canonical.clone();
+                        for e in &found {
+                            if e.visible {
+                                raw.insert(e.path.clone());
+                                if !old.raw.contains(&e.path) {
+                                    canonical.insert(canonical_or_raw(&e.path));
+                                }
+                            } else {
+                                hidden.insert(e.path.clone());
+                            }
+                        }
+                        Some(Arc::new(VisiblePaths { canonical, raw, hidden }))
+                    }
+                    None => None,
+                });
+            }
+            let mut paths: Vec<std::path::PathBuf> = found.iter().map(|c| c.path.clone()).collect();
+            paths.sort();
+            paths.dedup();
+            // Stamp every cataloged path as observed at this scan (missing = None), so a change is
+            // reported once and quiet after a failed rescan; loaded installed files are still also
+            // checked from `installed_files` by [`FontDb::fonts_changed`].
+            let files: Vec<(std::path::PathBuf, Option<FileStamp>)> = paths
+                .into_iter()
+                .map(|p| {
+                    let seen = file_stamp(&p);
+                    (p, seen)
+                })
+                .collect();
+            n = found.len();
+            *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = found;
+            if let Some(visible) = publish_visible {
+                *self.visible_paths.write().unwrap_or_else(PoisonError::into_inner) = visible;
+            }
+            let mut stamp = self.change_stamp.lock().unwrap_or_else(PoisonError::into_inner);
+            let platform = platform_signature.or_else(|| stamp.as_ref().and_then(|s| s.platform.clone()));
+            *stamp = Some(Arc::new(ChangeStamp { dirs, files, platform }));
+        }
         log::debug!("cataloged {n} system font faces");
-        *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = found;
         n
     }
 
     /// Load the files of the installed `family`. Returns whether any face was added.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn load_cataloged(&self, family: &str) -> bool {
+        // Catalog first (the initial scan publishes under the gate's write side).
+        self.ensure_catalog();
+        // Held from the catalog snapshot through inserting the faces, so a reload can't publish a
+        // new catalog and drop a face this lookup built from the old one after the snapshot.
+        let _gate = self.catalog_gate.read().unwrap_or_else(PoisonError::into_inner);
         let paths: Vec<std::path::PathBuf> = {
             let cat = self.read_catalog();
-            let mut p: Vec<_> = cat.iter().filter(|c| in_catalog_family(c, family)).map(|c| c.path.clone()).collect();
-            p.sort_by(|a, b| by_precedence(a, b));
-            p.dedup();
-            p
+            cat.iter().filter(|c| in_catalog_family(c, family)).map(|c| c.path.clone()).collect()
         };
+        let visible = self.visible_paths.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let paths = visible_first(paths, visible.as_deref());
         // The whole family arrives at once (see `insert_faces`).
         let mut faces = Vec::new();
         for p in paths {
@@ -513,6 +820,9 @@ impl FontDb {
         if !self.system_fonts_cataloged() {
             return false;
         }
+        self.ensure_catalog();
+        // Held from the catalog snapshot through inserting the faces, like `load_cataloged`.
+        let _gate = self.catalog_gate.read().unwrap_or_else(PoisonError::into_inner);
         // `ScopedFonts` has already resolved the canonical family name. On a cached miss,
         // borrow that key and normalize style characters lazily, with shared read access.
         if self
@@ -538,11 +848,11 @@ impl FontDb {
                 (c.family.eq_ignore_ascii_case(family) && norm(&c.style) == ns)
                     || c.wws.as_ref().is_some_and(|w| w.0.eq_ignore_ascii_case(family) && norm(&w.1) == ns)
             };
-            let mut p: Vec<_> = cat.iter().filter(|c| named(c)).map(|c| c.path.clone()).collect();
-            p.sort_by(|a, b| by_precedence(a, b));
-            p.dedup();
+            let p: Vec<_> = cat.iter().filter(|c| named(c)).map(|c| c.path.clone()).collect();
             p
         };
+        let visible = self.visible_paths.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let paths = visible_first(paths, visible.as_deref());
         let mut faces = Vec::new();
         for p in paths {
             if let Some(data) = self.read_installed(&p) {
@@ -699,6 +1009,10 @@ impl FontDb {
                 }
             }
         }
+        // Residual: this path snapshot is read without the catalog gate, so a reload publishing a
+        // new catalog between the snapshot and `add_faces` can leave a face for a removed path
+        // loaded (faces are never freed by this path). `load_cataloged` below takes the gate
+        // itself, so this path is not wrapped in the gate (it can run under `sys`).
         let mut paths: Vec<std::path::PathBuf> = self.catalog.read().unwrap_or_else(PoisonError::into_inner).iter().map(|e| e.path.clone()).collect();
         paths.sort_by(|a, b| by_precedence(a, b));
         paths.dedup();

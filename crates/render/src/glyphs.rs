@@ -10,20 +10,32 @@ use crate::Rendered;
 /// the font's em and centred.
 pub fn glyph_grid(db: &ScopedFonts<'_>, family: &str, style: &str, chars: &[char], cols: u32, cell: u32, color: [u8; 4]) -> Rendered {
     let face = db.face(family, style);
+    let gids: Vec<u32> = chars.iter().map(|c| face.glyph_for(*c)).collect();
+    glyph_grid_of(db, &face, &gids, cols, cell, color)
+}
+
+/// Draw glyph ids `gids` of `family`/`style` (as `db`, a document's fonts, has it) into a grid of
+/// `cols` columns of `cell`-pixel cells, in `color` (straight RGBA) on transparency. Glyph 0 and
+/// glyphs with no outline are blank.
+pub fn glyph_id_grid(db: &ScopedFonts<'_>, family: &str, style: &str, gids: &[u32], cols: u32, cell: u32, color: [u8; 4]) -> Rendered {
+    let face = db.face(family, style);
+    glyph_grid_of(db, &face, gids, cols, cell, color)
+}
+
+fn glyph_grid_of(db: &ScopedFonts<'_>, face: &designcraft_fonts::FontFace, gids: &[u32], cols: u32, cell: u32, color: [u8; 4]) -> Rendered {
     let cols = cols.max(1);
-    let rows = (chars.len() as u32).div_ceil(cols).max(1);
+    let rows = (gids.len() as u32).div_ceil(cols).max(1);
     let (w, h) = ((cols * cell).clamp(1, u16::MAX as u32) as u16, (rows * cell).clamp(1, u16::MAX as u32) as u16);
     let mut ctx = RenderContext::new(w, h);
     ctx.set_paint(peniko::Color::from_rgba8(color[0], color[1], color[2], color[3]));
     let upem = face.units_per_em().max(1.0);
     let (asc, desc) = face.vertical_metrics();
     let k = cell as f64 * 0.62 / upem;
-    for (i, c) in chars.iter().enumerate() {
-        let gid = face.glyph_for(*c);
+    for (i, &gid) in gids.iter().enumerate() {
         if gid == 0 {
             continue;
         }
-        let outline = db.outline(&face, gid);
+        let outline = db.outline(face, gid);
         if outline.elements().is_empty() {
             continue;
         }
@@ -93,6 +105,17 @@ mod tests {
         };
         assert!(ink(0, 0) > 30 && ink(1, 0) > 30 && ink(0, 1) > 30, "letters drawn");
         assert_eq!(ink(1, 1), 0, "a space is blank");
+    }
+
+    #[test]
+    fn glyph_id_grid_draws_by_glyph_id() {
+        let db = designcraft_fonts::FontDb::global().scoped(0);
+        let face = db.face(designcraft_fonts::DEFAULT_FAMILY, "Regular");
+        let img = glyph_id_grid(&db, designcraft_fonts::DEFAULT_FAMILY, "Regular", &[face.glyph_for('A'), 0], 2, 40, [0, 0, 0, 255]);
+        assert_eq!((img.width, img.height), (80, 40));
+        let ink = |cx: u32| (cx * 40..cx * 40 + 40).flat_map(|x| (0..40).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 128).count();
+        assert!(ink(0) > 30, "the glyph id for A draws ink");
+        assert_eq!(ink(1), 0, "gid 0 is blank");
     }
 
     #[test]

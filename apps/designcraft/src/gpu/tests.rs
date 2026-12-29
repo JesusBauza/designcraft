@@ -552,12 +552,18 @@ fn panics_in_wgpu_egui_wgpu_and_naga_are_graphics_failures() {
         r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\mod.rs",
         "/rustc/deps/wgpu-hal-30.0.1/src/vulkan/adapter.rs",
         "naga-30.0.0/src/back/spv/writer.rs",
+        "/Users/u/.cargo/git/checkouts/egui-057e9a0485eda407/600b52a/crates/egui-wgpu/src/winit.rs",
+        "crates/egui-wgpu/src/lib.rs",
     ] {
         assert!(in_graphics_stack(file), "{file}");
     }
-    for file in
-        ["apps/designcraft/src/main.rs", "/home/wgpu/designcraft/crates/ui-egui/src/lib.rs", "egui-0.36.2/src/context.rs", "winit-0.30.12/src/x.rs"]
-    {
+    for file in [
+        "apps/designcraft/src/main.rs",
+        "/home/wgpu/designcraft/crates/ui-egui/src/lib.rs",
+        "egui-0.36.2/src/context.rs",
+        "winit-0.30.12/src/x.rs",
+        "apps/designcraft-web/src/web.rs",
+    ] {
         assert!(!in_graphics_stack(file), "{file}");
     }
 }

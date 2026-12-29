@@ -452,38 +452,78 @@ fn paste_slice(
     })
 }
 
-/// Paste at the insertion point with another application's HTML flavour beside the text: markup
-/// holding a table pastes as formatted text (tables, merged cells, emphasis); other markup leaves
-/// the plain text to paste as [`paste_text`] does, with a warning for the link addresses and the
-/// `data:` images the markup held that plain text leaves out (images it only points to are dropped
-/// by the HTML reader without a trace). Markup that can't be imported (its tables hold
-/// more cells than one import builds) leaves the plain text too, with a warning. The HTML is not
-/// read in a table cell, for the text copied here (it pastes as copied) or with Clipboard Handling
-/// set to text only.
-fn paste_text_or_html(s: &mut Session, p: &Value, text: Option<&str>, html: Option<&str>) -> Result<Value> {
+/// Paste at the insertion point with another application's HTML or RTF flavour beside the text.
+/// HTML markup holding a table or RTF holding text pastes as formatted text (tables, merged cells,
+/// emphasis, size, font and paragraph formatting); HTML without a table leaves the plain text to
+/// paste as [`paste_text`] does, with a warning for the link addresses and the `data:` images the
+/// markup held that plain text leaves out (images it only points to are dropped by the HTML reader
+/// without a trace). Markup that can't be imported (its tables hold more cells than one import
+/// builds) or an RTF that can't be read or holds no text leaves the plain text too, with a warning.
+/// They are not read in a table cell, for the text copied here (it pastes as copied) or with
+/// Clipboard Handling set to text only.
+fn paste_text_or_markup(s: &mut Session, p: &Value, text: Option<&str>, html: Option<&str>, rtf: Option<&str>) -> Result<Value> {
     let t = s.doc()?.selection.text.ok_or_else(|| super::bad("edit.paste", "no insertion point"))?;
     let own = s.text_clipboard.as_ref().is_some_and(|(_, p, _)| text.is_none_or(|x| x.replace("\r\n", "\n") == *p));
-    let html = html.filter(|_| t.cell.is_none() && !own && s.prefs.paste_from_other_apps == crate::PasteFrom::Formatted);
-    let Some(html) = html else { return paste_text(s, p, text.map(str::to_string), true) };
-    let imp = match designcraft_textimport::import_html(html) {
-        Ok(imp) => imp,
-        Err(e) => {
-            use designcraft_textimport::ImportError::{Corrupt, TooLarge, Unsupported};
-            let (TooLarge(reason) | Corrupt(reason) | Unsupported(reason)) = e;
-            let mut r = paste_text(s, p, text.map(str::to_string), true)?;
-            if r.is_null() {
-                r = json!({});
-            }
-            add_warnings(&mut r, &[format!("the copied formatting could not be read ({reason}); pasted as text")]);
-            return Ok(r);
+    let formatted = t.cell.is_none() && !own && s.prefs.paste_from_other_apps == crate::PasteFrom::Formatted;
+    let (html, rtf) = (html.filter(|_| formatted), rtf.filter(|_| formatted));
+    // HTML warnings belong to the plain-text fallback; when RTF pastes formatted, the HTML content
+    // wasn't used and its warnings are dropped.
+    let mut fallback_warnings = Vec::new();
+    let mut format_failures: Vec<(String, String)> = Vec::new();
+    if let Some(html) = html {
+        match designcraft_textimport::import_html(html) {
+            Ok(imp) if !imp.story.tables.is_empty() => return paste_imported(s, t, imp),
+            Ok(imp) => fallback_warnings.extend(imp.warnings),
+            Err(e) => format_failures.push(unreadable_format(e)),
         }
-    };
-    if imp.story.tables.is_empty() {
-        let mut r = paste_text(s, p, text.map(str::to_string), true)?;
-        add_warnings(&mut r, &imp.warnings);
-        return Ok(r);
     }
-    paste_imported(s, t, imp)
+    if let Some(rtf) = rtf {
+        match designcraft_textimport::import_rtf(rtf.as_bytes()) {
+            Ok(imp) if !imp.story.text.trim().is_empty() => return paste_imported(s, t, imp),
+            Ok(_) => format_failures.push(empty_rtf_failure()),
+            Err(e) => format_failures.push(unreadable_format(e)),
+        }
+    }
+    // Plain text supplied by the caller, or the own copy `paste_text` falls back to (copied text or
+    // objects pasted as anchored objects), is a fallback. Other errors from `paste_text` still
+    // propagate unchanged.
+    let has_plain_fallback = text.is_some() || (s.text_clipboard.is_none() && s.clipboard.is_some());
+    if !has_plain_fallback && (!format_failures.is_empty() || !fallback_warnings.is_empty()) {
+        let mut refusal = String::from("the clipboard holds no text");
+        if !format_failures.is_empty() {
+            let reasons: Vec<&str> = format_failures.iter().map(|(reason, _)| reason.as_str()).collect();
+            refusal.push_str("; ");
+            refusal.push_str(&reasons.join("; "));
+        }
+        return Err(super::bad("edit.paste", refusal));
+    }
+    let mut warnings = fallback_warnings;
+    warnings.extend(format_failures.into_iter().map(|(_, warning)| warning));
+    let mut r = paste_text(s, p, text.map(str::to_string), true)?;
+    if !warnings.is_empty() && r.is_null() {
+        r = json!({});
+    }
+    add_warnings(&mut r, &warnings);
+    Ok(r)
+}
+
+/// The reason a formatted copy could not be read (for a refusal error), and its warning for the
+/// plain-text fallback.
+fn unreadable_format(e: designcraft_textimport::ImportError) -> (String, String) {
+    use designcraft_textimport::ImportError::{Corrupt, TooLarge, Unsupported};
+    let (TooLarge(reason) | Corrupt(reason) | Unsupported(reason)) = e;
+    let reason = format!("the copied formatting could not be read ({reason})");
+    let warning = format!("{reason}; pasted as text");
+    (reason, warning)
+}
+
+/// The refusal reason for RTF that holds no text, and its warning for the plain-text fallback.
+fn empty_rtf_failure() -> (String, String) {
+    ("the RTF holds no text".into(), format_warning("the RTF holds no text"))
+}
+
+fn format_warning(reason: &str) -> String {
+    format!("the copied formatting could not be read ({reason}); pasted as text")
 }
 
 /// An imported story pasted at the insertion point `t` as formatted text: the styles it names that
@@ -1076,7 +1116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{inPlace?: bool, spread?: index (0), text?: clipboard text (formatted when it is the text copied here), plainText?: bool (false; true uses destination formatting for supplied text and ignores html), html?: the system clipboard's HTML (another application's copy; at an insertion point outside table cells, markup holding a table pastes as formatted text with that table, else `text` pastes, with a warning when the markup's tables hold more than 250,000 cells together; links paste as their text, with a warning; images embedded in the markup as data: addresses are left out, with a warning, and images it only points to are left out without one; ignored with clipboardPaste textOnly and with cells selected), at?: [x, y] (spread coordinates of a new text frame's center), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}}. The desktop app can supply system clipboard text. If the engine receives no text, it pastes from the session clipboard according to the selection. With plainText false, null or an empty string supplies no text. With plainText true, supplied text must be a nonempty string. With no insertion point, text becomes a new text frame. Copied objects and formatted text whose colour profiles differ from this document's follow the colour policy or `profiles`; with askProfiles and Ask When Pasting on, nothing is pasted and the result is {profileQuestion: {rgb?, cmyk?: {from, to}}}. With cells selected, tab-separated text or copied cells fill the cells from the top-left selected cell; refused when the table is too small. Text fills rows by lines and columns by TABs, each cell keeping its formatting; an insertion point in a cell counts as that cell selected when the text holds a TAB. Cells or a table copied here replace the selected cells from the top-left one, with their fill, strokes and cell style; the target's merges stay. With an insertion point in a cell and no cells selected, a copied table or copied cells are nested in that cell as a table (tables nest at most 8 deep). With plainText true and text supplied, copied cells or a copied table paste as that text. Result for a cell paste: {cells, rows, cols, skipped, warnings?}; for objects: {ids, droppedActions?: button actions the copies lost because what they act on stayed in the other document}",
+            "{inPlace?: bool, spread?: index (0), text?: clipboard text (formatted when it is the text copied here), plainText?: bool (false; true uses destination formatting for supplied text and ignores html and rtf), html?: the system clipboard's HTML (another application's copy; at an insertion point outside table cells, markup holding a table pastes as formatted text with that table, else `text` pastes, with a warning when the markup's tables hold more than 250,000 cells together; links paste as their text, with a warning; images embedded in the markup as data: addresses are left out, with a warning, and images it only points to are left out without one; ignored with clipboardPaste textOnly and with cells selected), rtf?: the system clipboard's RTF (another application's copy; at an insertion point outside table cells, RTF holding text pastes as formatted text with its bold, italic, underline, size, font family and paragraph alignment, indents and spacing, an HTML table beside it taking precedence, and with a warning when the RTF holds no text or cannot be read; ignored with clipboardPaste textOnly, with plainText and with cells selected), at?: [x, y] (spread coordinates of a new text frame's center), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}}. The desktop app can supply system clipboard text. If the engine receives no text, it pastes from the session clipboard according to the selection. With plainText false, null or an empty string supplies no text. With plainText true, supplied text must be a nonempty string. With no insertion point, text becomes a new text frame. Copied objects and formatted text whose colour profiles differ from this document's follow the colour policy or `profiles`; with askProfiles and Ask When Pasting on, nothing is pasted and the result is {profileQuestion: {rgb?, cmyk?: {from, to}}}. With cells selected, tab-separated text or copied cells fill the cells from the top-left selected cell; refused when the table is too small. Text fills rows by lines and columns by TABs, each cell keeping its formatting; an insertion point in a cell counts as that cell selected when the text holds a TAB. Cells or a table copied here replace the selected cells from the top-left one, with their fill, strokes and cell style; the target's merges stay. With an insertion point in a cell and no cells selected, a copied table or copied cells are nested in that cell as a table (tables nest at most 8 deep). With plainText true and text supplied, copied cells or a copied table paste as that text. Result for a cell paste: {cells, rows, cols, skipped, warnings?}; for objects: {ids, droppedActions?: button actions the copies lost because what they act on stayed in the other document}",
             // The system clipboard may hold text from another app, so Paste is always available.
             has_doc,
             |s, p| {
@@ -1102,7 +1142,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if !formatted {
                         return paste_text(s, p, text.map(str::to_string), false);
                     }
-                    return paste_text_or_html(s, p, text, super::str_param(p, "html").filter(|h| !plain && !h.is_empty()));
+                    return paste_text_or_markup(
+                        s,
+                        p,
+                        text,
+                        super::str_param(p, "html").filter(|h| !plain && !h.is_empty()),
+                        super::str_param(p, "rtf").filter(|r| !plain && !r.is_empty()),
+                    );
                 }
                 // No text: the system clipboard still holds the object copy (the caller leaves it out then).
                 if let Some(text) = text {
@@ -1146,7 +1192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste in Place",
             ["Edit"],
             Some("Cmd+Alt+Shift+V"),
-            "{spread?: index (0), text?: nonempty clipboard text at a caret, plainText?: bool (false; true uses destination formatting for supplied text), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}} — at an insertion point or with cells selected, pastes as edit.paste does; colour profiles as edit.paste",
+            "{spread?: index (0), text?: nonempty clipboard text at a caret, plainText?: bool (false; true uses destination formatting for supplied text and ignores rtf), rtf?: the system clipboard's RTF (another application's copy; as edit.paste's rtf at a caret outside table cells; ignored with clipboardPaste textOnly, with plainText and with cells selected), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}} — at an insertion point or with cells selected, pastes as edit.paste does; colour profiles as edit.paste",
             has_doc,
             |s, p| {
                 let text = p.get("text");
@@ -1159,8 +1205,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if text.is_some() && s.doc()?.selection.text.is_none() {
                     return Err(super::bad("edit.pasteInPlace", "clipboard text requires a text insertion point"));
                 }
+                if p.get("rtf").and_then(Value::as_str).is_some_and(|rtf| !rtf.is_empty()) && s.doc()?.selection.text.is_none() {
+                    return Err(super::bad("edit.pasteInPlace", "clipboard rtf requires a text insertion point"));
+                }
                 let mut params = json!({"inPlace": true, "spread": p.get("spread")});
-                for key in ["text", "plainText", "askProfiles", "profiles"] {
+                for key in ["text", "plainText", "rtf", "askProfiles", "profiles"] {
                     if let Some(value) = p.get(key) {
                         params[key] = value.clone();
                     }

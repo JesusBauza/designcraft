@@ -205,6 +205,13 @@ pub fn import_html(text: &str) -> Result<Imported, ImportError> {
     html::import(text)
 }
 
+/// RTF from the system clipboard, a leading UTF-8 BOM skipped. Keeps bold, italic, underline, size,
+/// font family and paragraph alignment, indents and spacing; tables paste as text and pictures are
+/// left out with a warning.
+pub fn import_rtf(bytes: &[u8]) -> Result<Imported, ImportError> {
+    rtf::import(bytes)
+}
+
 /// The worksheets and range names of a workbook, for the Spreadsheet Import Options.
 pub fn sheets(name: &str, bytes: &[u8]) -> Result<SheetsInfo, ImportError> {
     match workbook_format(name, bytes) {
@@ -326,6 +333,30 @@ mod tests {
         assert!(i.warnings.iter().any(|w| w.contains("Link targets")), "{:?}", i.warnings);
         let i = import("anchor.md", b"<a id=\"top\"></a>\n\nJust text\n\n| A |\n|---|\n| <a name=\"x\"></a>b |\n").unwrap();
         assert!(i.warnings.is_empty(), "an anchor loses nothing: {:?}", i.warnings);
+    }
+
+    #[test]
+    fn rtf_from_the_clipboard_skips_a_utf8_bom() {
+        let bytes = b"\xEF\xBB\xBF{\\rtf1\\ansi\\fs32 {\\b Bold} {\\i Italic}}";
+        let i = import_rtf(bytes).unwrap();
+        assert_eq!(i.story.text, "Bold Italic");
+        let bold = i.story.text.find("Bold").unwrap() + 1;
+        let italic = i.story.text.find("Italic").unwrap() + 1;
+        assert_eq!(i.story.char_format_at(bold).over.font_style.as_deref(), Some("Bold"));
+        assert_eq!(i.story.char_format_at(italic).over.font_style.as_deref(), Some("Italic"));
+        assert!(i.story.char_format_at(bold).over.size.is_some_and(|size| size > 12.0));
+    }
+
+    #[test]
+    fn rtf_file_import_skips_a_utf8_bom_too() {
+        let bytes = b"\xEF\xBB\xBF{\\rtf1\\ansi\\fs32 {\\b Bold} {\\i Italic}}";
+        let i = import("bom.rtf", bytes).unwrap();
+        assert_eq!(i.story.text, "Bold Italic");
+        let bold = i.story.text.find("Bold").unwrap() + 1;
+        let italic = i.story.text.find("Italic").unwrap() + 1;
+        assert_eq!(i.story.char_format_at(bold).over.font_style.as_deref(), Some("Bold"));
+        assert_eq!(i.story.char_format_at(italic).over.font_style.as_deref(), Some("Italic"));
+        assert!(i.story.char_format_at(bold).over.size.is_some_and(|size| size > 12.0));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Where DesignCraft falls short of InDesign
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-08 · **Change:** minor (gap 5: a start that finds no graphics adapter at all forgets the recorded backend failures once; gap 3: IDML override pairs restore local copies, keep legacy lists warning-free and index export pairing; gap 3 shrunk: object-style anchored-object settings survive IDML import/export as editable data, #2920; gap 4: Optical kerning fitted to InDesign's values on ten faces, size dependence open (#2517); Estonian hyphenation; gap 7 closed: pull-request quality gate already runs; linked placed images and multi-image place; gap 20: automatic recovery and Pages-panel thumbnails moved off the interface thread; gap 21 shrunk: pt-BR translates the whole interface; gap 29 added: document tabs can't be reordered (overflowing tabs now scroll); placed graphic layer-option preservation and explicit rendering warnings; gap 16 shrunk: File › File Info; gap 16: Convert Variable to Text; gap 28 added: placed-PDF font repair remains after visible unembedded font detection, #909; gap 26 shrunk: autoflow fills the following pages before it adds pages at the end; gap 6 shrunk: Type › Reload Fonts reads fonts installed, edited or removed while running (#328); gap 3: Package links are relative, #340; gap 27 closed: the loaded text cursor threads into a frame inside a group (#1075); .indd and .indt open through indd-utils; gap 0 shrunk: text threads by hand; threading gaps added; Optical kerning from outlines (#181); gap 6: macOS lists fonts that font services and managers activate; shared print spooler; image clipping paths from IDML; Tabs panel listed as present (#343); book chapter update safety; gap 16: Based on Parent leftovers; bounded control click/drag input; swatches on placed greyscale and bitmap images) · **Target:** Adobe InDesign 2026 (21.6)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-28 · **Change:** minor (gap 1 shrunk on macOS: Paste in Place follows the Pages-panel selected page (#348), RTF clipboard paste keeps formatting (#212), right-click context menus and double-click word selection re-verified on Apple Silicon (macOS 27.3.1, Apple M1); gap 0 closed: Smart Text Reflow prunes only pages autoflow added itself, per page and story and across save/reopen (#3407); pages created with a Primary Text Frame document are not removable capacity, deleted autoflow pages stay deleted and manual threading works (#165, #140, #194, #352); gap 29 closed: document tabs reorder by drag or Window ▸ Arrange ▸ Move Document Backward/Forward (Cmd+Alt+Left / Cmd+Alt+Right) and detach into the second window; gap 5: a start that finds no graphics adapter at all forgets the recorded backend failures once; gap 3: IDML override pairs restore local copies, keep legacy lists warning-free and index export pairing; gap 3 shrunk: object-style anchored-object settings survive IDML import/export as editable data, #2920; gap 4: Optical kerning fitted to InDesign's values on ten faces, size dependence open (#2517); Estonian hyphenation; gap 7 closed: pull-request quality gate already runs; linked placed images and multi-image place; gap 20: automatic recovery and Pages-panel thumbnails moved off the interface thread; gap 21 shrunk: pt-BR translates the whole interface; gap 29 added: document tabs can't be reordered (overflowing tabs now scroll); placed graphic layer-option preservation and explicit rendering warnings; gap 16 shrunk: File › File Info; gap 16: Convert Variable to Text; gap 28 added: placed-PDF font repair remains after visible unembedded font detection, #909; gap 26 shrunk: autoflow fills the following pages before it adds pages at the end; gap 6 shrunk: Type › Reload Fonts reads fonts installed, edited or removed while running (#328); gap 3: Package links are relative, #340; gap 27 closed: the loaded text cursor threads into a frame inside a group (#1075); .indd and .indt open through indd-utils; gap 0 shrunk: text threads by hand; threading gaps added; Optical kerning from outlines (#181); gap 6: macOS lists fonts that font services and managers activate; shared print spooler; image clipping paths from IDML; Tabs panel listed as present (#343); book chapter update safety; gap 16: Based on Parent leftovers; bounded control click/drag input; swatches on placed greyscale and bitmap images; gap 11 closed: Paragraph/Character Styles panel edit/delete verified and tested (#169) and caret character formatting survives style redefines (#289); gap 6 verified on macOS: user font folders (`~/Library/Fonts`) found and used for text and PDF export; the desktop app notices font changes by itself and recomposes open documents; Type › Reload Fonts and the watcher drop fonts the scan no longer lists (a font manager's deactivated font outside the font folders); CoreText-disabled fonts stay out of font menus but remain resolvable; a failed CoreText list keeps cataloged and loaded fonts) · **Target:** Adobe InDesign 2026 (21.6)
 
 Every known shortfall against InDesign 2026, one entry each, ranked by how much it stops an
 InDesign professional from doing real work. This is the work list: agents pick from the top.
@@ -14,23 +14,24 @@ Kind: **F** feature · **U** UI/UX · **T** typography · **FF** file format · 
 
 ## Alpha blocker (the core-workflow gate in [roadmap.md](roadmap.md#alpha-gate))
 
-### 0. Primary Text Frame autoflow adds pages users can't delete (F) · **ALPHA BLOCKER**
-- **Missing:** fixes to Smart Text Reflow on the Primary Text Frame, which users report adding
-  pages they can't delete (#165). Threading by hand works (ports, loaded text cursor, `text.thread` / `text.unthread` /
-  `text.removeFromThread`).
-- **Evidence:** #165.
-- **Impact:** a long story in a Primary Text Frame document can leave pages the designer can't
-  remove.
-- **Estimate:** 5–7 h.
-- **Doc:** [ui-parity.md](ui-parity.md)
+### 0. Primary Text Frame autoflow adds pages users can't delete (F)
+- **Done:** Smart Text Reflow prunes only pages autoflow added itself for that story
+  (`DocSettings.reflow_added_pages`, kept with the document across save and reopen); pages
+  created with a Primary Text Frame document are not removable capacity, and deleting
+  autoflow-added pages stays deleted (#165, #3407). Threading by hand works (ports, loaded text
+  cursor, `text.thread` / `text.unthread` / `text.removeFromThread`; #140, #194, #352).
 
 ## Blocking (beta can't be declared while these are open)
 
 ### 1. Basic editing fails for many users (U, S)
-- **Missing:** object copy/paste on Windows and Linux (#351, #348, #312, #185, #164, #201, text RTF
-  paste #212); Paste in Place onto the selected page (#348); right-click context menus that don't
-  open (#238, #187, #160, #312); double-click word selection in fields
-  (#189); character formatting set at a caret is discarded (#289).
+- **Missing:** object copy/paste on Windows and Linux (#351, #312, #185, #164, #201);
+  right-click context menus on Windows/Linux (#312, #354).
+- **Fixed/verified on macOS (2026-12-28, macOS 27.3.1, Apple M1):** Paste in Place and object
+  paste target the page selected in the Pages panel (#348; shared UI fix with tests); pasting
+  another application's RTF at a caret keeps its formatting (`edit.paste`/`edit.pasteInPlace`
+  `rtf?` param, shared fix with tests, #212); right-click context menus (canvas, object, text,
+  spelling; #187, #238, #160) and double-click word/line selection (#189) re-verified working
+  with pointer tests and not reproducible on Apple Silicon.
 - **Evidence:** 16 issues from 2026-10-05 to 2026-10-10, mostly against the 0.4/0.5 release builds.
 - **Safety:** control-channel clicks and drags reject invalid or over-budget counts before
   queuing input (#732), including combined drag steps, repeated clicks and already pending events.
@@ -103,12 +104,19 @@ Kind: **F** feature · **U** UI/UX · **T** typography · **FF** file format · 
 - **Doc:** [hardware-parity.md](hardware-parity.md)
 
 ### 6. Installed fonts not always found (F)
-- **Missing:** fonts in user font folders used for text (#161, #110, #107), fonts that font
-  services and managers activate on Windows, noticing by itself when fonts change on disk (#328:
-  Type › Reload Fonts, `font.reload`, reads them again on request since 2026-10-16).
-- **Evidence:** on macOS the scan reads the font files CoreText has available, so fonts that
-  Adobe Fonts and font managers activate are listed (#261, #327, 2026-10-11); not yet confirmed
-  by the reporters.
+- **Missing:** fonts that font services and managers activate on Windows.
+- **Evidence:** user font folders are scanned on macOS: `~/Library/Fonts` fonts are listed in
+  the font menu, resolved as installed by `font.list` and embedded in PDF export (#161, #110,
+  #107; verified on macOS 27.3.1, Apple M1); on macOS the scan reads the font files CoreText has
+  available, so fonts that Adobe Fonts and font managers activate are listed (#261, #327,
+  2026-10-11); the desktop app notices fonts installed, edited, removed or re-saved under a new
+  file name while running on its own (a cheap metadata check every 2 s and the CoreText list
+  every 60 s) and recomposes open documents, while Type › Reload Fonts (`font.reload`) does the
+  same on request with `{cataloged, changed}` unchanged (#328, #547). Fonts the scan no longer
+  lists (a font manager deactivating a font outside the font folders) are dropped; folder fonts
+  that CoreText does not list (Font Book-disabled) stay out of font menus while still resolving in
+  a document, a visible copy wins over a hidden older duplicate, and a failed CoreText list keeps
+  cataloged and loaded fonts; not yet confirmed by the reporters.
 - **Impact:** documents set in the client's fonts render in Source Sans 3: wrong everywhere.
 - **Estimate:** 10–20 h (VectorCraft has a port, #261).
 - **Doc:** [typography-parity.md](typography-parity.md)
@@ -154,10 +162,15 @@ Kind: **F** feature · **U** UI/UX · **T** typography · **FF** file format · 
 - **Estimate:** 25–45 h. **Doc:** [hardware-parity.md](hardware-parity.md)
 
 ### 11. Paragraph and character style editing reliability (F)
-- **Missing:** saving edits and deleting a paragraph style reported failing (#169).
-- **Have:** the Tabs panel (Type › Tabs: a ruler over the text column, alignment, leader and
-  Align On) and a Tabs section in Paragraph Style Options (#343).
-- **Estimate:** 10–20 h. **Doc:** [ui-parity.md](ui-parity.md)
+- **Done:** editing and deleting paragraph and character styles from the Paragraph and
+  Character Styles panels works end to end and is covered by panel tests: panel rows and
+  dialogs, context menus, Preserve Formatting, Based On and child styles, GREP, nested styles
+  and drop caps (`crates/ui-egui/src/panels/styles.rs`; #169). Caret character formatting
+  survives style redefines: `style.paragraph.redefine` and `style.character.redefine` keep the
+  pending character style, clear inherited overrides absorbed into the style and keep masked
+  attributes (`crates/engine/src/cmd/style/paragraph.rs`; #289). The Tabs panel (Type › Tabs:
+  a ruler over the text column, alignment, leader and Align On) and a Tabs section in Paragraph
+  Style Options are present (#343).
 
 ### 12. Tables in depth (F)
 - **Missing:** anchored objects in cells not drawn (#163); Table ▸ Table Options and Cell Options
@@ -300,9 +313,14 @@ Kind: **F** feature · **U** UI/UX · **T** typography · **FF** file format · 
   PDF/UA validation of exports. **Estimate:** 15–25 h.
 
 ### 29. Document tabs can't be reordered (U)
-- **Missing:** dragging a document tab to reorder it, and dragging it out into its own window. Tabs scroll,
-  list every document and keep the active one in view when they overflow.
-- **Estimate:** 3–5 h.
+- **Done:** tabs reorder by drag or Window ▸ Arrange ▸ Move Document Backward/Forward (Cmd+Alt+Left /
+  Cmd+Alt+Right), and dragging a tab out of the strip detaches its document into the second native
+  window (`window.detachDocument`, `window.attachDocument`); closing or tearing the detached window
+  returns it to the main strip with content, dirty state, history and view intact. Tabs scroll, list
+  every document and keep the active one in view when they overflow. While the detached window has
+  focus, the macOS menu bar commands and global shortcuts act on the main window's active document,
+  and the detached window's canvas takes typing and tool keys; `file.activate` refuses a detached
+  document until it is attached (`window.attachDocument`).
 
 ## Out of scope (by design)
 
@@ -314,6 +332,10 @@ Cue. These are excluded from every percentage.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | minor | Gap 6 shrunk: macOS user font folders (`~/Library/Fonts`) verified found and used for text and PDF export (#161, #110, #107); the desktop app notices font changes automatically (metadata every 2 s, CoreText list every 60 s); Reload Fonts and the watcher drop fonts the scan no longer lists (CoreText-deactivated font-manager fonts) (#328, #547); CoreText-disabled fonts stay out of font menus but resolve, visible copies win, and a failed CoreText list keeps loaded fonts |
+| 2026-12-27 | minor | Gap 11 closed: Paragraph/Character Styles panel edit/delete verified and tested (#169); caret character formatting survives style redefines (#289) |
+| 2026-12-27 | minor | Gap 0 closed: Smart Text Reflow prunes only pages autoflow added itself for that story, across save/reopen (#3407); setup pages stay, deleted pages stay deleted (#165) |
+| 2026-12-26 | minor | Gap 29 closed: document tabs reorder by drag or Move Document Backward/Forward (Cmd+Alt+Left / Cmd+Alt+Right); a tab dragged out opens in the second window and closing it returns to the strip |
 | 2026-12-08 | minor | Gap 4 shrunk: Optical kerning is fitted to InDesign's values on ten text faces (#2517); its dependence on type size is still missing (#1429) and optical estimate lowered to 2–5 h |
 | 2026-11-15 | trivial | Gap 7 closed: the quality gate already runs on every pull request and push to main (#1352) |
 | 2026-11-14 | minor | Gaps 19 and 20 shrunk: placed files are linked with proxies and a hash (save format 5); multi-image place cursor, grid and contact sheet |

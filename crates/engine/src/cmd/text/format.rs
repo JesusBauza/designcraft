@@ -105,6 +105,53 @@ impl TypingFormat {
         let cleared = self.cleared.iter().filter(|k| *k == "position").cloned().collect();
         Self { doc: self.doc, at, attrs, cleared, style: None, clear_inherited: false }
     }
+
+    /// The character style chosen at the caret, if one was chosen.
+    pub(crate) fn chosen_style(&self) -> Option<&str> {
+        self.style.as_deref()
+    }
+
+    /// After a style redefinition absorbed the typing attributes: an attribute stays only
+    /// when `masked` (the pending character style's attributes) would give it another value;
+    /// the rest are cleared so stale surrounding overrides show the redefined style instead.
+    pub(crate) fn after_redefine(&self, masked: &CharAttrs) -> Self {
+        let mut f = self.clone();
+        let mut props = designcraft_doc::CharProps::default();
+        props.apply(masked);
+        let mut keep = self.attrs.diff_from(&props);
+        let masked_keys = masked.keys();
+        for key in keep.keys().to_vec() {
+            if !masked_keys.contains(&key) {
+                let _ = keep.set_json(key, &Value::Null);
+            }
+        }
+        let keep_keys = keep.keys();
+        for key in self.attrs.keys() {
+            let name = camel_key(key);
+            if !keep_keys.contains(&key) && !f.cleared.iter().any(|k| k == &name) {
+                f.cleared.push(name);
+            }
+        }
+        f.attrs = keep;
+        f
+    }
+}
+
+/// An attribute's snake_case key as its camelCase command/JSON name.
+fn camel_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut up = false;
+    for c in key.chars() {
+        if c == '_' {
+            up = true;
+        } else if up {
+            out.push(c.to_ascii_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `style.character.apply` at a bare caret: the style is for the next typing there, as `type.char` keeps a caret's
@@ -136,7 +183,7 @@ pub(crate) fn set_typing_char_style(s: &mut Session, name: &str, clear: bool) ->
 
 /// [`typing_format`] without a character style the document no longer has (deleted since it was chosen), so typing
 /// never writes a run naming a missing style.
-pub(super) fn live_typing_format(s: &Session) -> Option<TypingFormat> {
+pub(crate) fn live_typing_format(s: &Session) -> Option<TypingFormat> {
     let mut f = typing_format(s)?.clone();
     let styles = &s.active()?.doc.styles;
     if f.style.as_deref().is_some_and(|name| styles.char_style(name).is_none()) {
