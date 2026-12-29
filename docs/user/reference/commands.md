@@ -969,7 +969,7 @@ How to read an entry:
 **Paste** · menu: Edit · shortcut: `Cmd+V`
 
 ```text
-{inPlace?: bool, spread?: index (0), text?: clipboard text (formatted when it is the text copied here), plainText?: bool (false; true uses destination formatting for supplied text and ignores html), html?: the system clipboard's HTML (another application's copy; at an insertion point outside table cells, markup holding a table pastes as formatted text with that table, else `text` pastes, with a warning when the markup's tables hold more than 250,000 cells together; links paste as their text, with a warning; images embedded in the markup as data: addresses are left out, with a warning, and images it only points to are left out without one; ignored with clipboardPaste textOnly and with cells selected), at?: [x, y] (spread coordinates of a new text frame's center), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}}. The desktop app can supply system clipboard text. If the engine receives no text, it pastes from the session clipboard according to the selection. With plainText false, null or an empty string supplies no text. With plainText true, supplied text must be a nonempty string. With no insertion point, text becomes a new text frame. Copied objects and formatted text whose colour profiles differ from this document's follow the colour policy or `profiles`; with askProfiles and Ask When Pasting on, nothing is pasted and the result is {profileQuestion: {rgb?, cmyk?: {from, to}}}. With cells selected, tab-separated text or copied cells fill the cells from the top-left selected cell; refused when the table is too small. Text fills rows by lines and columns by TABs, each cell keeping its formatting; an insertion point in a cell counts as that cell selected when the text holds a TAB. Cells or a table copied here replace the selected cells from the top-left one, with their fill, strokes and cell style; the target's merges stay. With an insertion point in a cell and no cells selected, a copied table or copied cells are nested in that cell as a table (tables nest at most 8 deep). With plainText true and text supplied, copied cells or a copied table paste as that text. Result for a cell paste: {cells, rows, cols, skipped, warnings?}; for objects: {ids, droppedActions?: button actions the copies lost because what they act on stayed in the other document}
+{inPlace?: bool, spread?: index (0), text?: clipboard text (formatted when it is the text copied here), plainText?: bool (false; true uses destination formatting for supplied text and ignores html and rtf), html?: the system clipboard's HTML (another application's copy; at an insertion point outside table cells, markup holding a table pastes as formatted text with that table, else `text` pastes, with a warning when the markup's tables hold more than 250,000 cells together; links paste as their text, with a warning; images embedded in the markup as data: addresses are left out, with a warning, and images it only points to are left out without one; ignored with clipboardPaste textOnly and with cells selected), rtf?: the system clipboard's RTF (another application's copy; at an insertion point outside table cells, RTF holding text pastes as formatted text with its bold, italic, underline, size, font family and paragraph alignment, indents and spacing, an HTML table beside it taking precedence, and with a warning when the RTF holds no text or cannot be read; ignored with clipboardPaste textOnly, with plainText and with cells selected), at?: [x, y] (spread coordinates of a new text frame's center), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}}. The desktop app can supply system clipboard text. If the engine receives no text, it pastes from the session clipboard according to the selection. With plainText false, null or an empty string supplies no text. With plainText true, supplied text must be a nonempty string. With no insertion point, text becomes a new text frame. Copied objects and formatted text whose colour profiles differ from this document's follow the colour policy or `profiles`; with askProfiles and Ask When Pasting on, nothing is pasted and the result is {profileQuestion: {rgb?, cmyk?: {from, to}}}. With cells selected, tab-separated text or copied cells fill the cells from the top-left selected cell; refused when the table is too small. Text fills rows by lines and columns by TABs, each cell keeping its formatting; an insertion point in a cell counts as that cell selected when the text holds a TAB. Cells or a table copied here replace the selected cells from the top-left one, with their fill, strokes and cell style; the target's merges stay. With an insertion point in a cell and no cells selected, a copied table or copied cells are nested in that cell as a table (tables nest at most 8 deep). With plainText true and text supplied, copied cells or a copied table paste as that text. Result for a cell paste: {cells, rows, cols, skipped, warnings?}; for objects: {ids, droppedActions?: button actions the copies lost because what they act on stayed in the other document}
 ```
 
 ### `edit.pasteImage`
@@ -985,7 +985,7 @@ How to read an entry:
 **Paste in Place** · menu: Edit · shortcut: `Cmd+Alt+Shift+V`
 
 ```text
-{spread?: index (0), text?: nonempty clipboard text at a caret, plainText?: bool (false; true uses destination formatting for supplied text), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}} — at an insertion point or with cells selected, pastes as edit.paste does; colour profiles as edit.paste
+{spread?: index (0), text?: nonempty clipboard text at a caret, plainText?: bool (false; true uses destination formatting for supplied text and ignores rtf), rtf?: the system clipboard's RTF (another application's copy; as edit.paste's rtf at a caret outside table cells; ignored with clipboardPaste textOnly, with plainText and with cells selected), askProfiles?: bool, profiles?: {rgb?, cmyk?: keep|convert}} — at an insertion point or with cells selected, pastes as edit.paste does; colour profiles as edit.paste
 ```
 
 ### `edit.pasteInto`
@@ -1448,6 +1448,14 @@ How to read an entry:
 {dir?, background?} — write the unsaved documents that changed since their last checkpoint to the recovery folder (the app does this on a timer; `background` queues the writes and returns at once) → {saved} or {queued}; each counts the documents written or queued by this call, so it is 0 when every unsaved document's checkpoint is already current
 ```
 
+### `file.reorder`
+
+**Reorder Documents**
+
+```text
+{order: [uid, …]} — the open documents' uids in their new tab order (a permutation of the open documents; the active document stays active). Unknown, repeated or missing uids are refused and nothing changes → {active: active document index or null, order: [uid]}
+```
+
 ### `file.revert`
 
 **Revert** · menu: File
@@ -1619,7 +1627,7 @@ How to read an entry:
 **Reload Fonts** · menu: Type
 
 ```text
-{} — scans the font folders again and reads again the installed font files changed or removed since they were read, then recomposes the open documents → {cataloged, changed: [path]}
+{} — scans the font folders again, drops installed faces whose file changed, was removed, is no longer listed or is hidden in the platform font list (a font manager's deactivated or Font Book-disabled font), reads again the installed font files changed or removed since they were read, then recomposes the open documents → {cataloged, changed: [path]}
 ```
 
 ### `font.replace`
@@ -4903,7 +4911,7 @@ How to read an entry:
 **Type**
 
 ```text
-{text, raw?: bool (no typographer's quotes)} — replaces the selected text; a lone break character in a body cell of a table in a story's text sets the row's Start Row instead
+{text, raw?: bool (no typographer's quotes), features?: [OpenType tags] — turns these features on for the inserted text only (e.g. the Glyphs panel's alternates)} — replaces the selected text; a lone break character in a body cell of a table in a story's text sets the row's Start Row instead
 ```
 
 ### `text.move`

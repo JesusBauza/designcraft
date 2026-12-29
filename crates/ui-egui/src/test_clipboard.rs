@@ -16,6 +16,8 @@ pub struct FakeClip {
     pub private: Option<Vec<u8>>,
     /// A craft-objects bundle.
     pub objects: Option<Vec<u8>>,
+    /// Another application's RTF formatted text.
+    pub rtf: Option<Vec<u8>>,
     /// What marks the last copy from here as this process's, while the clipboard still holds it.
     pub own: Option<OwnCopy>,
     /// How many times Paste read the object flavours.
@@ -29,7 +31,7 @@ pub type FakeClipboard = std::rc::Rc<std::cell::RefCell<FakeClip>>;
 /// Another application copies `text` and an image of `image` pixels.
 pub fn copy_elsewhere(clip: &FakeClipboard, text: Option<&str>, image: Option<(u32, u32)>) {
     let mut c = clip.borrow_mut();
-    (c.text, c.image, c.svg, c.graphic, c.private, c.objects, c.own) = (text.map(str::to_string), image, None, None, None, None, None);
+    (c.text, c.image, c.svg, c.graphic, c.private, c.objects, c.rtf, c.own) = (text.map(str::to_string), image, None, None, None, None, None, None);
 }
 
 /// Services over a fake clipboard that holds `text` and an image of `image` pixels.
@@ -54,7 +56,7 @@ pub fn fake_clipboard(text: Option<&str>, image: Option<(u32, u32)>) -> (FakeCli
             c.text = formats.text.clone();
             c.graphic = formats.pdf.clone().map(|pdf| ("Pasted graphic.pdf".to_string(), pdf));
             (c.private, c.objects) = (formats.private.clone(), formats.objects.clone());
-            (c.image, c.svg, c.own) = (None, None, own);
+            (c.image, c.svg, c.rtf, c.own) = (None, None, None, own);
             c.written.push(formats);
         })),
         clipboard_own: Some(Box::new(move || o.borrow().own.clone())),
@@ -65,6 +67,7 @@ pub fn fake_clipboard(text: Option<&str>, image: Option<(u32, u32)>) -> (FakeCli
                 let held = match mime {
                     PRIVATE_MIME => c.private.clone(),
                     OBJECTS_MIME => c.objects.clone(),
+                    "text/rtf" => c.rtf.clone(),
                     _ => None,
                 };
                 held.map(|bytes| (mime.to_string(), bytes))

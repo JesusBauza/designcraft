@@ -102,9 +102,24 @@ pub struct FontDb {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     font_dirs: Vec<std::path::PathBuf>,
     /// Lists the font files outside `font_dirs` that the system font scan reads too, asked again by
-    /// each scan ([`platform_font_files`] for [`FontDb::global`]).
+    /// each scan ([`platform_font_files`] for [`FontDb::global`]). `None` when the platform's
+    /// lister failed (a transient failure): the scan then keeps its previous platform entries.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    font_files: fn() -> Vec<std::path::PathBuf>,
+    font_files: fn() -> Option<Vec<std::path::PathBuf>>,
+    /// The paths the platform's complete font list makes visible when it filters the scan (macOS
+    /// CoreText: Font Book-disabled fonts are absent from it). `None` when nothing is filtered
+    /// (before a platform list, non-macOS, an empty list); a failed list keeps the previous set.
+    #[cfg(not(target_arch = "wasm32"))]
+    visible_paths: RwLock<Option<Arc<VisiblePaths>>>,
+    /// Serializes system font scans and reloads (never taken by lookups).
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_lock: Mutex<()>,
+    /// Serializes catalog publication with the snapshots lookups take before reading files.
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog_gate: RwLock<()>,
+    /// What the last scan saw, for [`FontDb::fonts_changed`] and [`FontDb::platform_fonts_changed`].
+    #[cfg(not(target_arch = "wasm32"))]
+    change_stamp: Mutex<Option<Arc<ChangeStamp>>>,
     /// Set once the font folders have been scanned. Lookups by family name wait for the first
     /// scan, so what they find doesn't depend on what ran before them.
     #[cfg(not(target_arch = "wasm32"))]
@@ -157,7 +172,7 @@ use system::file_face_names;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use system::font_dirs_in;
 #[cfg(not(target_arch = "wasm32"))]
-use system::{CatalogEntry, FileStamp};
+use system::{CatalogEntry, ChangeStamp, FileStamp, VisiblePaths};
 pub use system::{ReloadedFonts, system_font_dirs};
 
 impl FlipPen {

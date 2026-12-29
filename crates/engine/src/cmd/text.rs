@@ -25,8 +25,8 @@ use edit::{change_case, delete, delete_surrounding, fill_placeholder, insert};
 pub(crate) use edit::{curl_quotes, delete_selection};
 pub(crate) use format::{
     Target, TypingFormat, apply_char_attrs, drop_typing_char_style, effective_char_format, format_chars, format_paras, format_paras_with_options,
-    format_targets, format_targets_pub, justification_order_error, justification_rows_changed, justification_rows_named, rename_typing_char_style,
-    rename_typing_swatch, set_typing_char_style, validate_char_fill, validate_justification_order, validate_para_values,
+    format_targets, format_targets_pub, justification_order_error, justification_rows_changed, justification_rows_named, live_typing_format,
+    rename_typing_char_style, rename_typing_swatch, set_typing_char_style, validate_char_fill, validate_justification_order, validate_para_values,
 };
 use format::{break_link, kern_pair, kern_step, leading_step, link_style, para_toggle, pick_up_format, step_size, swap_fill_stroke};
 use opentype::{open_type, open_type_features, set_features};
@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Type",
             [],
             None,
-            "{text, raw?: bool (no typographer's quotes)} — replaces the selected text; a lone break character in a body cell of a table in a story's text sets the row's Start Row instead",
+            "{text, raw?: bool (no typographer's quotes), features?: [OpenType tags] — turns these features on for the inserted text only (e.g. the Glyphs panel's alternates)} — replaces the selected text; a lone break character in a body cell of a table in a story's text sets the row's Start Row instead",
             has_text,
             insert
         ),

@@ -81,9 +81,54 @@ fn row_start_of(text: &str) -> Option<designcraft_doc::StartParagraph> {
     chars.next().is_none().then_some(start)
 }
 
+/// Turns `features` on for the characters of `range`, keeping the features already effective there.
+/// Each inserted run and paragraph is resolved from its own format, collected before any change.
+fn apply_insert_features(st: &mut designcraft_doc::Story, styles: &designcraft_doc::Styles, range: std::ops::Range<usize>, features: &[String]) {
+    if range.is_empty() || features.is_empty() {
+        return;
+    }
+    let a = floor_char_boundary(&st.text, range.start.min(st.len()));
+    let b = floor_char_boundary(&st.text, range.end.min(st.len())).max(a);
+    if a >= b {
+        return;
+    }
+    // The inserted runs, cut at paragraph ends (a return stays with the paragraph it ends).
+    let runs: Vec<(std::ops::Range<usize>, designcraft_doc::story::CharFormat)> =
+        st.runs().filter(|(r, _)| r.start < b && r.end > a).map(|(r, f)| (r.start.max(a)..r.end.min(b), f.clone())).collect();
+    let mut pieces: Vec<(std::ops::Range<usize>, designcraft_doc::story::CharFormat, usize)> = Vec::new();
+    for (run, format) in runs {
+        let mut start = run.start;
+        while start < run.end {
+            let end = st.text[start..run.end].find('\n').map_or(run.end, |i| start + i + 1);
+            pieces.push((start..end, format.clone(), st.para_at(start)));
+            start = end;
+        }
+    }
+    for (piece_range, piece_format, para_index) in pieces {
+        let Some(para) = st.paras.get(para_index).cloned() else { continue };
+        let (_, base) = styles.resolve_para(&para);
+        let mut list = styles.resolve_char(&base, &piece_format).otf_features;
+        for tag in features {
+            designcraft_doc::otf::set(&mut list, tag, true);
+        }
+        st.format_chars(piece_range, |f| f.over.otf_features = Some(list.clone()));
+    }
+}
+
 pub(super) fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let text = crate::cmd::text_param(p, "text");
     let raw = p.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let features: Vec<String> = match p.get("features") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| match v.as_str() {
+                Some(tag) if tag.len() == 4 && tag.chars().all(|c| c.is_ascii_alphanumeric()) => Ok(tag.to_string()),
+                _ => Err(bad("text.insert", "`features` must be a list of four-letter OpenType feature tags")),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(bad("text.insert", "`features` must be a list of four-letter OpenType feature tags")),
+    };
     // The Tab key in a table cell moves to the next cell (Shift-Tab: `table.prevCell`); a raw tab
     // (Insert Special Character, the Special Characters panel) is typed. Footnote text is
     // addressed as a cell too: a Tab there is typed.
@@ -109,6 +154,7 @@ pub(super) fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let typing = live_typing_format(s);
     // A position chosen for the typing wins over the one a note reference before the caret gives.
     let chosen_position = typing.as_ref().is_some_and(|f| s.active().is_some_and(|a| f.sets_position(&a.doc.styles)));
+    let styles = s.doc()?.doc.styles.clone();
     let mut follows_ref = false;
     let result = s.edit(|d, sel| {
         let t = sel.text.ok_or_else(|| bad("text.insert", "no insertion point"))?;
@@ -189,6 +235,9 @@ pub(super) fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(after) = after_ref {
                 raise_after_note_ref(st, at, &text, after);
             }
+            if !features.is_empty() {
+                apply_insert_features(st, &styles, at..at + text.len(), &features);
+            }
             let pos = at + text.len() - trail;
             sel.text = Some(TextSel { anchor: pos, focus: pos, ..t });
 
@@ -219,6 +268,9 @@ pub(super) fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             && !text.is_empty()
         {
             raise_after_note_ref(st, r.start, &text, after);
+        }
+        if !features.is_empty() {
+            apply_insert_features(st, &styles, r.start..r.start + text.len(), &features);
         }
         let pos = r.start + text.len() - trail;
         sel.text = Some(TextSel { anchor: pos, focus: pos, ..t });
@@ -1223,5 +1275,183 @@ mod table_return_tests {
         s.execute("text.select", &json!({"story": sid.0, "anchor": after - 1, "focus": after - 1})).unwrap();
         s.execute("text.delete", &json!({"forward": true, "word": true})).unwrap();
         assert_eq!(text(&s), before.replace("CDEFGH", ""));
+    }
+}
+
+#[cfg(test)]
+mod insert_features_tests {
+    use designcraft_doc::StoryId;
+    use serde_json::json;
+
+    use crate::Session;
+
+    fn story_text(s: &Session, sid: StoryId) -> String {
+        s.doc().unwrap().doc.stories[&sid].text.clone()
+    }
+
+    fn format_at(s: &Session, sid: StoryId, at: usize) -> designcraft_doc::story::CharFormat {
+        s.doc().unwrap().doc.stories[&sid].format_after(at).clone()
+    }
+
+    fn effective_features(s: &Session, sid: StoryId, at: usize) -> Vec<String> {
+        let doc = &s.doc().unwrap().doc;
+        let st = &doc.stories[&sid];
+        let para = st.paras.get(st.para_at(at)).cloned().unwrap();
+        let (_, base) = doc.styles.resolve_para(&para);
+        doc.styles.resolve_char(&base, st.format_after(at)).otf_features
+    }
+
+    #[test]
+    fn inserted_text_takes_the_features_and_undo_removes_it_in_one_step() {
+        for tracking in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "BC"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("changes.track", &json!({"on": tracking})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 1})).unwrap();
+            let steps = s.doc().unwrap().history.undo.len();
+            s.execute("text.insert", &json!({"text": "A", "features": ["salt"]})).unwrap();
+            assert_eq!(story_text(&s, sid), "BAC", "tracking {tracking}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step, tracking {tracking}");
+            let f = format_at(&s, sid, 1);
+            assert!(f.over.otf_features.as_deref().is_some_and(|t| t.contains(&"salt".to_string())), "tracking {tracking}: {f:?}");
+            assert!(effective_features(&s, sid, 1).contains(&"salt".to_string()));
+            // The surrounding characters keep their own format.
+            assert!(format_at(&s, sid, 0).over.otf_features.is_none(), "tracking {tracking}");
+            assert!(format_at(&s, sid, 2).over.otf_features.is_none(), "tracking {tracking}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(story_text(&s, sid), "BC", "one undo removes the insertion, tracking {tracking}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "tracking {tracking}");
+        }
+    }
+
+    #[test]
+    fn inherited_otf_features_are_kept_when_inserting_with_features() {
+        for tracking in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "X"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("changes.track", &json!({"on": tracking})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+            s.execute("type.openType", &json!({"feature": "onum"})).unwrap();
+            s.execute("text.insert", &json!({"text": "A", "features": ["salt"]})).unwrap();
+            let f = effective_features(&s, sid, 0);
+            assert!(f.contains(&"onum".to_string()) && f.contains(&"salt".to_string()), "tracking {tracking}: {f:?}");
+            // The original character after it keeps its own features.
+            assert!(!effective_features(&s, sid, 1).contains(&"salt".to_string()), "tracking {tracking}");
+        }
+    }
+
+    #[test]
+    fn typing_format_features_at_a_caret_are_kept_after_earlier_text() {
+        for tracking in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "XY"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("changes.track", &json!({"on": tracking})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 1})).unwrap();
+            s.execute("type.openType", &json!({"feature": "onum"})).unwrap();
+            s.execute("text.insert", &json!({"text": "A", "features": ["salt"]})).unwrap();
+            assert_eq!(story_text(&s, sid), "XAY", "tracking {tracking}");
+            let f = effective_features(&s, sid, 1);
+            assert!(f.contains(&"onum".to_string()) && f.contains(&"salt".to_string()), "tracking {tracking}: {f:?}");
+            let y = effective_features(&s, sid, 2);
+            assert!(!y.contains(&"onum".to_string()) && !y.contains(&"salt".to_string()), "tracking {tracking}: Y keeps its own features: {y:?}");
+        }
+    }
+
+    #[test]
+    fn replaced_selections_features_are_kept_without_the_preceding_run() {
+        for tracking in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "BCD"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("changes.track", &json!({"on": tracking})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 1})).unwrap();
+            s.execute("type.openType", &json!({"feature": "smcp"})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 3})).unwrap();
+            s.execute("type.openType", &json!({"feature": "onum"})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 3})).unwrap();
+            s.execute("text.insert", &json!({"text": "A", "features": ["salt"]})).unwrap();
+            let at = story_text(&s, sid).find('A').unwrap();
+            let f = effective_features(&s, sid, at);
+            assert!(f.contains(&"onum".to_string()) && f.contains(&"salt".to_string()), "tracking {tracking}: {f:?}");
+            assert!(!f.contains(&"smcp".to_string()), "tracking {tracking}: the preceding character's smcp does not leak: {f:?}");
+        }
+    }
+
+    #[test]
+    fn multi_paragraph_insert_features_keep_each_paragraphs_inherited_features() {
+        for tracking in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "XY\nZW"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("changes.track", &json!({"on": tracking})).unwrap();
+            s.execute("style.paragraph.create", &json!({"name": "Smcp", "chars": {"otfFeatures": ["smcp"]}})).unwrap();
+            s.execute("style.paragraph.create", &json!({"name": "Onum", "chars": {"otfFeatures": ["onum"]}})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+            s.execute("style.paragraph.apply", &json!({"name": "Smcp"})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 3, "focus": 3})).unwrap();
+            s.execute("style.paragraph.apply", &json!({"name": "Onum"})).unwrap();
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 1})).unwrap();
+            s.execute("type.openType", &json!({"feature": "onum"})).unwrap();
+            s.execute("text.insert", &json!({"text": "A\nB", "features": ["salt"]})).unwrap();
+            assert_eq!(story_text(&s, sid), "XA\nBY\nZW", "tracking {tracking}");
+            // Both inserted characters take salt and keep their paragraph's smcp and the caret's onum.
+            for at in [1, 3] {
+                let f = effective_features(&s, sid, at);
+                assert!(f.contains(&"salt".to_string()), "tracking {tracking}, at {at}: {f:?}");
+                assert!(f.contains(&"smcp".to_string()) && f.contains(&"onum".to_string()), "tracking {tracking}, at {at}: {f:?}");
+            }
+            // The surrounding characters keep their own paragraphs' features.
+            let x = effective_features(&s, sid, 0);
+            assert!(
+                x.contains(&"smcp".to_string()) && !x.contains(&"salt".to_string()) && !x.contains(&"onum".to_string()),
+                "tracking {tracking}: {x:?}"
+            );
+            let y = effective_features(&s, sid, 4);
+            assert!(
+                y.contains(&"smcp".to_string()) && !y.contains(&"salt".to_string()) && !y.contains(&"onum".to_string()),
+                "tracking {tracking}: {y:?}"
+            );
+            let z = effective_features(&s, sid, 6);
+            assert!(
+                z.contains(&"onum".to_string()) && !z.contains(&"smcp".to_string()) && !z.contains(&"salt".to_string()),
+                "tracking {tracking}: {z:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_features_are_refused_and_insert_nothing() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "BC"})).unwrap();
+        let sid = StoryId(r["story"].as_u64().unwrap());
+        s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 1})).unwrap();
+        for bad in [json!("salt"), json!(["sal"]), json!(["salt", 1]), json!(["sal!"]), json!({"salt": true})] {
+            let err = s.execute("text.insert", &json!({"text": "A", "features": bad})).unwrap_err();
+            assert!(err.to_string().contains("four-letter OpenType feature tags"), "{bad}: {err}");
+            assert_eq!(story_text(&s, sid), "BC", "{bad}");
+        }
+    }
+
+    #[test]
+    fn absent_null_or_empty_features_leave_the_format_unchanged() {
+        for params in [json!({"text": "A"}), json!({"text": "A", "features": null}), json!({"text": "A", "features": []})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 200], "content": "text", "text": "BC"})).unwrap();
+            let sid = StoryId(r["story"].as_u64().unwrap());
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 1, "focus": 1})).unwrap();
+            s.execute("text.insert", &params).unwrap();
+            assert_eq!(story_text(&s, sid), "BAC", "{params}");
+            assert!(format_at(&s, sid, 1).over.otf_features.is_none(), "{params}: {:?}", format_at(&s, sid, 1));
+        }
     }
 }

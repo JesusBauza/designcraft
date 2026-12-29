@@ -182,28 +182,49 @@ impl ScopedFonts<'_> {
     }
 
     /// The available families as the font menus list them (see [`ScopedFonts::families`]), each
-    /// with its group and native name, unsorted ([`crate::sort_for_menu`] orders them).
+    /// with its group and native name, unsorted ([`crate::sort_for_menu`] orders them). Families
+    /// with no visible face (or catalog entry) are hidden when the platform's complete font list
+    /// filters the scan (Font Book-disabled fonts); lookups still resolve them.
     pub fn family_infos(&self) -> Vec<FamilyInfo> {
-        let mut out: Vec<FamilyInfo> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for f in self.own().iter().chain(self.db.read_faces().iter()) {
-            if seen.insert(f.family.to_lowercase()) {
-                let (group, native) = f.menu_group();
-                out.push(FamilyInfo { family: f.family.clone(), group, native: native.map(str::to_string) });
+        // Slots keep first-seen order: a hidden candidate for a family is replaced by the first
+        // visible one that appears later.
+        let mut out: Vec<Option<FamilyInfo>> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut add = |family: &str, info: FamilyInfo, visible: bool| {
+            let key = family.to_lowercase();
+            match at.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(out.len());
+                    out.push(visible.then_some(info));
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let i = *slot.get();
+                    if out[i].is_none() && visible {
+                        out[i] = Some(info);
+                    }
+                }
             }
+        };
+        for f in self.own().iter() {
+            let (group, native) = f.menu_group();
+            add(&f.family, FamilyInfo { family: f.family.clone(), group, native: native.map(str::to_string) }, true);
+        }
+        for f in self.db.read_faces().iter() {
+            let (group, native) = f.menu_group();
+            add(&f.family, FamilyInfo { family: f.family.clone(), group, native: native.map(str::to_string) }, self.db.face_visible(f));
         }
         #[cfg(not(target_arch = "wasm32"))]
         for c in self.db.read_catalog().iter() {
-            if seen.insert(c.family.to_lowercase()) {
-                out.push(FamilyInfo { family: c.family.clone(), group: c.group, native: c.native.clone() });
-            }
+            add(&c.family, FamilyInfo { family: c.family.clone(), group: c.group, native: c.native.clone() }, c.visible);
         }
-        out
+        out.into_iter().flatten().collect()
     }
 
-    /// Style names available for `family` (Regular first, then by weight).
+    /// Style names available for `family` (Regular first, then by weight). When the platform's
+    /// visibility filter is active and the family has visible styles, hidden styles are left out;
+    /// a family with only hidden styles still lists all of them.
     pub fn styles(&self, family: &str) -> Vec<String> {
-        self.style_traits(family).into_iter().map(|t| t.2).collect()
+        self.visible_or_all_style_traits(family).into_iter().map(|t| t.2).collect()
     }
 
     /// Weight and italic of a style of `family`: from the font when it is known, else from the
@@ -234,7 +255,7 @@ impl ScopedFonts<'_> {
             WIDTHS.iter().filter(|w| n.contains(*w)).count()
         };
         let cur_widths = widths(current);
-        self.style_traits(family)
+        self.visible_or_all_style_traits(family)
             .into_iter()
             .filter(|(i, w, _)| *i == want_italic && bold.is_none_or(|b| b == (*w >= 600.0)))
             .min_by(|a, b| {
@@ -248,35 +269,51 @@ impl ScopedFonts<'_> {
     /// `(italic, weight, name)` of each style of `family` (the document's, loaded, or installed),
     /// Regular first, then by weight.
     fn style_traits(&self, family: &str) -> Vec<(bool, f32, String)> {
-        let v = self.exact_style_traits(family);
+        self.style_traits_filtered(family, false)
+    }
+
+    /// [`ScopedFonts::style_traits`] preferring visible styles when the visibility filter is active:
+    /// visible styles alone when the family has any, else all styles of the hidden-only family.
+    fn visible_or_all_style_traits(&self, family: &str) -> Vec<(bool, f32, String)> {
+        let visible = self.style_traits_filtered(family, true);
+        if visible.is_empty() { self.style_traits_filtered(family, false) } else { visible }
+    }
+
+    fn style_traits_filtered(&self, family: &str, visible_only: bool) -> Vec<(bool, f32, String)> {
+        let v = self.exact_style_traits(family, visible_only);
         if !v.is_empty() {
             return v;
         }
-        alternate_names(family).map(|f| self.exact_style_traits(f)).find(|v| !v.is_empty()).unwrap_or_default()
+        alternate_names(family).map(|f| self.exact_style_traits(f, visible_only)).find(|v| !v.is_empty()).unwrap_or_default()
     }
 
-    fn exact_style_traits(&self, family: &str) -> Vec<(bool, f32, String)> {
+    fn exact_style_traits(&self, family: &str, visible_only: bool) -> Vec<(bool, f32, String)> {
         let canonical = self.canonical_family(family);
         let family = canonical.as_deref().unwrap_or(family);
-        let v = self.named_style_traits(family, false);
+        let v = self.named_style_traits(family, false, visible_only);
         // No face of that typographic family: the family may be a WWS name (see `find`).
-        if v.is_empty() { self.named_style_traits(family, true) } else { v }
+        if v.is_empty() { self.named_style_traits(family, true, visible_only) } else { v }
     }
 
     /// [`ScopedFonts::exact_style_traits`] by the faces' typographic names, or by their WWS names
-    /// when `by_wws`.
-    fn named_style_traits(&self, family: &str, by_wws: bool) -> Vec<(bool, f32, String)> {
+    /// when `by_wws`. With `visible_only`, own/document fonts and visible loaded faces/catalog
+    /// entries are kept, hidden installed ones dropped.
+    fn named_style_traits(&self, family: &str, by_wws: bool, visible_only: bool) -> Vec<(bool, f32, String)> {
         let mut v: Vec<(bool, f32, String)> = self
             .own()
             .iter()
             .chain(self.db.read_faces().iter())
             .filter(|f| !f.style.contains('{'))
+            .filter(|f| !visible_only || self.db.face_visible(f))
             .filter_map(|f| known_as(&f.family, &f.style, f.wws.as_ref(), by_wws).map(|n| (f, n)))
             .filter(|(_, (fam, _))| fam.eq_ignore_ascii_case(family))
             .map(|(f, (_, style))| (f.italic, f.weight, style.to_string()))
             .collect();
         #[cfg(not(target_arch = "wasm32"))]
         for c in self.db.read_catalog().iter() {
+            if visible_only && !c.visible {
+                continue;
+            }
             if let Some((fam, style)) = known_as(&c.family, &c.style, c.wws.as_ref(), by_wws)
                 && fam.eq_ignore_ascii_case(family)
                 && !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(style))

@@ -76,7 +76,7 @@ pub fn start() {
                         log::info!("designcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                         let device_graphics = creator_graphics.clone();
                         // This also observes an already-lost WebGPU device through its lost promise.
-                        rs.device.set_device_lost_callback(move |reason, message| {
+                        rs.set_device_lost_callback(move |reason, message| {
                             graphics_failed(&device_graphics, GRAPHICS_TITLE, GRAPHICS_MESSAGE, &format!("Device loss ({reason:?}): {message}"));
                         });
                     }

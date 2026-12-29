@@ -475,6 +475,302 @@ fn tab_of<S>(h: &egui_kittest::Harness<'static, S>, title: &str) -> Option<egui:
     h.query_all_by(|n| n.role() == egui::accesskit::Role::Tab && n.label().is_some_and(|l| l.contains(title))).map(|n| n.rect()).next()
 }
 
+fn app_with_docs(titles: &[&str]) -> crate::DesignApp {
+    let mut app = app();
+    for title in titles {
+        app.run("file.new", serde_json::json!({"pages": 1, "title": title})).unwrap();
+    }
+    app
+}
+
+#[test]
+fn detaching_a_document_moves_it_to_the_second_window_keeping_its_state() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2", "Doc 3"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    // Edit Doc 2 so it has content and unsaved changes, then return to Doc 1.
+    app.run("file.activate", serde_json::json!({"index": 1})).unwrap();
+    app.run("frame.create", serde_json::json!({"rect": [36, 36, 200, 200]})).unwrap();
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    assert_eq!(app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap(), serde_json::json!(true));
+    assert_eq!(app.detached, Some(uids[1]));
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "the active document stays active");
+    let doc2 = app.session.documents().iter().find(|d| d.uid == uids[1]).unwrap();
+    assert!(doc2.is_dirty(), "the detached document keeps its dirty state");
+    assert_eq!(doc2.doc.spreads.iter().flat_map(|sp| &sp.items).count(), 1, "and its content");
+    assert_eq!(app.session.documents().len(), 3, "it stays open in the session");
+}
+
+#[test]
+fn detaching_the_active_document_activates_its_neighbour_and_the_last_leaves_none() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2", "Doc 3"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    app.run("file.activate", serde_json::json!({"index": 1})).unwrap();
+    assert_eq!(app.run("window.detachDocument", serde_json::json!({})).unwrap(), serde_json::json!(true));
+    assert_eq!(app.detached, Some(uids[1]));
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[2]), "the next tab takes the active place");
+
+    // Detaching the last tab moves active to the previous one.
+    let mut last = app_with_docs(&["A", "B", "C"]);
+    let luids: Vec<u64> = last.session.documents().iter().map(|d| d.uid).collect();
+    last.run("window.detachDocument", serde_json::json!({})).unwrap();
+    assert_eq!(last.detached, Some(luids[2]));
+    assert_eq!(last.session.active().map(|d| d.uid), Some(luids[1]), "the previous tab takes the active place");
+
+    // Detaching the only main-window document leaves none active; the document stays open.
+    let mut single = app_with_docs(&["Only"]);
+    let only = single.session.documents()[0].uid;
+    assert_eq!(single.run("window.detachDocument", serde_json::json!({})).unwrap(), serde_json::json!(true));
+    assert_eq!(single.detached, Some(only));
+    assert_eq!(single.session.active_index(), None);
+    assert_eq!(single.session.documents().len(), 1);
+}
+
+#[test]
+fn detach_commands_refuse_unknown_documents_and_attach_restores_the_tab() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    assert!(app.run("window.detachDocument", serde_json::json!({"uid": 999_999})).is_err());
+    assert!(app.run("window.detachDocument", serde_json::json!({"index": 9})).is_err());
+    assert_eq!(app.detached, None);
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[1]));
+    let mut empty = app_with_docs(&[]);
+    assert!(empty.run("window.detachDocument", serde_json::json!({})).is_err());
+
+    // Dirty Doc 1, detach it, then attach: it becomes active with its content and dirty state.
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    app.run("frame.create", serde_json::json!({"rect": [36, 36, 100, 100]})).unwrap();
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[0]})).unwrap();
+    assert!(app.session.documents().iter().find(|d| d.uid == uids[0]).is_some_and(|d| d.is_dirty()));
+    assert_eq!(app.run("window.attachDocument", serde_json::json!({})).unwrap(), serde_json::json!(true));
+    assert_eq!(app.detached, None);
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
+    let doc = app.session.documents().iter().find(|d| d.uid == uids[0]).unwrap();
+    assert!(doc.is_dirty(), "attaching keeps the dirty state");
+    assert_eq!(doc.doc.spreads.iter().flat_map(|sp| &sp.items).count(), 1, "and the content");
+    assert_eq!(app.run("window.attachDocument", serde_json::json!({})).unwrap(), serde_json::json!(false), "nothing detached: false");
+
+    // New Window on returns the detached document to the tab strip.
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[0]})).unwrap();
+    assert_eq!(app.detached, Some(uids[0]));
+    assert_eq!(app.run("window.newWindow", serde_json::json!({"on": true})).unwrap(), serde_json::json!(true));
+    assert_eq!(app.detached, None);
+    app.run("window.newWindow", serde_json::json!({"on": false})).unwrap();
+    // Split Window on clears it too.
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    app.run("window.split", serde_json::json!({"on": true})).unwrap();
+    assert_eq!(app.detached, None);
+    app.run("window.split", serde_json::json!({"on": false})).unwrap();
+}
+
+#[test]
+fn closing_the_detached_document_clears_detach() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[0]})).unwrap();
+    let index = app.session.documents().iter().position(|d| d.uid == uids[0]).unwrap();
+    app.run("file.close", serde_json::json!({"index": index})).unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    let mut h = test_window::open(app, vec2(1200.0, 800.0));
+    h.run_steps(3);
+    assert_eq!(h.state().app.detached, None, "closing the detached document clears it");
+}
+
+#[test]
+fn detaching_a_tab_removes_it_from_the_main_strip_and_reordering_keeps_the_active_tab() {
+    let mut h = tabs_window(&doc_names(3), 0, vec2(1200.0, 600.0));
+    h.run_steps(4);
+    let uids: Vec<u64> = h.state().app.session.documents().iter().map(|d| d.uid).collect();
+    let active_uid = h.state().app.session.active().map(|d| d.uid);
+    h.state_mut().app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    h.run_steps(4);
+    assert_eq!(tab_of(&h, "Doc 2 @"), None, "the detached document has no tab in the main strip");
+    assert!(tab_of(&h, "Doc 1 @").is_some() && tab_of(&h, "Doc 3 @").is_some());
+    // Reorder so Doc 3 precedes Doc 1; the main strip draws that order and the active document stays active.
+    h.state_mut().app.run("file.reorder", serde_json::json!({"order": [uids[2], uids[0], uids[1]]})).unwrap();
+    h.run_steps(4);
+    let d1 = tab_of(&h, "Doc 1 @").expect("Doc 1 tab");
+    let d3 = tab_of(&h, "Doc 3 @").expect("Doc 3 tab");
+    assert!(d3.min.x < d1.min.x, "Doc 3's tab is drawn before Doc 1's");
+    assert_eq!(tab_of(&h, "Doc 2 @"), None);
+    assert_eq!(h.state().app.session.active().map(|d| d.uid), active_uid, "the active document stays active");
+}
+
+#[test]
+fn a_dirty_document_tab_shows_its_modified_mark_and_keeps_it_across_detach() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    app.run("file.activate", serde_json::json!({"index": 1})).unwrap();
+    app.run("frame.create", serde_json::json!({"rect": [36, 36, 100, 100]})).unwrap();
+    let modified_tab = |h: &egui_kittest::Harness<'static, Framed>, title: &str| {
+        h.query_all_by(|n| n.role() == egui::accesskit::Role::Tab && n.label().is_some_and(|l| l.contains(title) && l.contains("modified")))
+            .next()
+            .is_some()
+    };
+    let mut h = framed_window(app, Frame::Native, vec2(1200.0, 600.0));
+    h.run_steps(4);
+    assert!(modified_tab(&h, "Doc 2"), "the dirty document's tab shows its modified mark");
+    h.state_mut().app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    h.run_steps(4);
+    assert!(modified_tab(&h, "Doc 2"), "the detached document's tab keeps its modified mark");
+    h.state_mut().app.run("window.attachDocument", serde_json::json!({})).unwrap();
+    h.run_steps(4);
+    assert!(tab_of(&h, "Doc 2 @").is_some() && modified_tab(&h, "Doc 2"), "the reattached tab still shows it");
+}
+
+#[test]
+fn reorder_uids_places_moved_tabs_before_the_tab_they_sit_before() {
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3, 4], None, &[4], Some(2)), vec![1, 4, 2, 3]);
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3, 4], None, &[1, 3], None), vec![2, 4, 1, 3]);
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3], None, &[2], Some(3)), vec![1, 2, 3]);
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3], None, &[9], None), vec![1, 2, 3], "uids not open are ignored");
+    // The detached document keeps its slot while the visible tabs reorder.
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3, 4], Some(2), &[4], Some(1)), vec![4, 2, 1, 3]);
+    assert_eq!(super::status_bar::reorder_uids(&[1, 2, 3, 4], Some(2), &[4, 1], None), vec![3, 2, 4, 1]);
+}
+
+#[test]
+fn next_and_previous_document_skip_the_detached_document() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2", "Doc 3"]);
+    let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    assert_eq!(app.session.active_index(), Some(0));
+    app.run("window.nextDocument", serde_json::json!({})).unwrap();
+    assert_eq!(app.session.active_index(), Some(2), "Doc 3 is next; the detached Doc 2 is skipped");
+    app.run("window.nextDocument", serde_json::json!({})).unwrap();
+    assert_eq!(app.session.active_index(), Some(0), "wraps among the visible documents");
+    app.run("window.previousDocument", serde_json::json!({})).unwrap();
+    assert_eq!(app.session.active_index(), Some(2));
+    assert_ne!(app.session.active().map(|d| d.uid), Some(uids[1]), "the detached document never becomes active");
+    // With fewer than two visible documents the active document stays as it is.
+    let mut two = app_with_docs(&["A", "B"]);
+    let auids: Vec<u64> = two.session.documents().iter().map(|d| d.uid).collect();
+    two.run("window.detachDocument", serde_json::json!({"uid": auids[1]})).unwrap();
+    let active = two.session.active_index();
+    assert_eq!(active, Some(0));
+    two.run("window.nextDocument", serde_json::json!({})).unwrap();
+    assert_eq!(two.session.active_index(), active);
+    two.run("window.previousDocument", serde_json::json!({})).unwrap();
+    assert_eq!(two.session.active_index(), active);
+}
+
+#[test]
+fn activating_the_detached_document_is_refused() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2"]);
+    let uids = doc_order(&app);
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    assert_eq!(app.session.active_index(), Some(0));
+    let err = app.run("file.activate", serde_json::json!({"index": 1})).unwrap_err();
+    assert!(err.contains("own window") && err.contains("window.attachDocument"), "{err}");
+    assert_eq!(app.session.active_index(), Some(0), "the refused activation leaves the main window's active document alone");
+    assert_eq!(app.detached, Some(uids[1]));
+    // With no `index`, `file.activate` addresses index 0 as the engine does: refused when that is the detached document.
+    let mut first = app_with_docs(&["Doc 1", "Doc 2"]);
+    let fuids = doc_order(&first);
+    first.run("file.activate", serde_json::json!({"index": 1})).unwrap();
+    first.run("window.detachDocument", serde_json::json!({"uid": fuids[0]})).unwrap();
+    assert_eq!(first.session.active_index(), Some(1));
+    assert!(first.run("file.activate", serde_json::json!({})).is_err(), "default index 0 is the detached document");
+    assert_eq!(first.session.active_index(), Some(1));
+}
+
+fn doc_order(app: &crate::DesignApp) -> Vec<u64> {
+    app.session.documents().iter().map(|d| d.uid).collect()
+}
+
+#[test]
+fn move_document_forward_and_backward_commands_reorder_visible_tabs() {
+    let mut app = app_with_docs(&["Doc 1", "Doc 2", "Doc 3"]);
+    let uids = doc_order(&app);
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    let r = app.run("window.moveDocumentForward", serde_json::json!({})).unwrap();
+    assert_eq!(r, serde_json::json!([uids[1], uids[0], uids[2]]));
+    assert_eq!(doc_order(&app), vec![uids[1], uids[0], uids[2]], "the active document moves one tab later");
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "the active document stays the same by uid");
+    let r = app.run("window.moveDocumentBackward", serde_json::json!({})).unwrap();
+    assert_eq!(r, serde_json::json!([uids[0], uids[1], uids[2]]));
+    assert_eq!(doc_order(&app), vec![uids[0], uids[1], uids[2]], "and back");
+    // No-op at the ends returns the order unchanged.
+    assert_eq!(app.run("window.moveDocumentBackward", serde_json::json!({})).unwrap(), serde_json::json!(uids));
+    assert_eq!(doc_order(&app), uids);
+
+    // With a detached document in the middle, moving past it keeps its slot in the session order.
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
+    let r = app.run("window.moveDocumentForward", serde_json::json!({})).unwrap();
+    assert_eq!(r, serde_json::json!([uids[2], uids[1], uids[0]]));
+    assert_eq!(doc_order(&app)[1], uids[1], "the detached document keeps its place");
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
+    let r = app.run("window.moveDocumentBackward", serde_json::json!({})).unwrap();
+    assert_eq!(r, serde_json::json!([uids[0], uids[1], uids[2]]));
+    assert_eq!(doc_order(&app)[1], uids[1]);
+    // At the last visible tab, Forward is a no-op.
+    app.run("window.moveDocumentForward", serde_json::json!({})).unwrap();
+    let at_end = doc_order(&app);
+    assert_eq!(app.run("window.moveDocumentForward", serde_json::json!({})).unwrap(), serde_json::json!(at_end));
+    assert_eq!(doc_order(&app), at_end);
+}
+
+#[test]
+fn move_document_shortcuts_reorder_visible_tabs() {
+    use egui::{Event, Key, Modifiers};
+    let mut app = app_with_docs(&["Doc 1", "Doc 2", "Doc 3"]);
+    let uids = doc_order(&app);
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    let ctx = crate::test_window::context();
+    let press = |app: &mut crate::DesignApp, key: Key| {
+        let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+        let events = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| crate::menus::shortcuts(app, &ui.ctx().clone())).textures_delta.clear();
+    };
+    press(&mut app, Key::ArrowRight);
+    assert_eq!(doc_order(&app), vec![uids[1], uids[0], uids[2]], "Cmd+Alt+Right moves the active tab forward");
+    press(&mut app, Key::ArrowLeft);
+    assert_eq!(doc_order(&app), uids, "Cmd+Alt+Left moves it back");
+    assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
+}
+
+#[test]
+fn the_detached_window_keeps_focus_pane_until_the_main_canvas_is_pressed() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut app = app_with_docs(&["Doc 1", "Doc 2"]);
+    let uids = doc_order(&app);
+    app.run("file.activate", serde_json::json!({"index": 0})).unwrap();
+    app.run("window.detachDocument", serde_json::json!({"uid": uids[1]})).unwrap();
+    let ctx = crate::test_window::context();
+    let mut time = 0.0;
+    let mut frame = |app: &mut crate::DesignApp, events: Vec<Event>| {
+        time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    app.focus_pane = 1;
+    frame(&mut app, vec![]);
+    assert_eq!(app.focus_pane, 1, "the main window does not take focus back while the detached window is open");
+    // Presentation does not draw the detached viewport, so its embedded area cannot cover the
+    // main canvas when the pointer is pressed there in this harness.
+    app.ui.screen_mode = crate::ScreenMode::Presentation;
+    frame(&mut app, vec![]);
+    let main = app.canvas_rect.expect("main canvas rect");
+    frame(&mut app, vec![Event::PointerMoved(main.center())]);
+    frame(&mut app, vec![Event::PointerButton { pos: main.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    frame(&mut app, vec![Event::PointerButton { pos: main.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    assert_eq!(app.focus_pane, 0, "a press in the main canvas takes focus back");
+}
+
 /// The names of twelve documents, "Doc 1" to "Doc 12".
 fn doc_names(count: usize) -> Vec<String> {
     (1..=count).map(|n| format!("Doc {n}")).collect()

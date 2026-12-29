@@ -97,6 +97,117 @@ mod redefine_tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
     }
+
+    #[test]
+    fn redefine_paragraph_keeps_the_pending_character_style_and_absorbs_typing_attrs() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let story = s.execute("frame.create", &json!({"rect":[36,36,300,200],"content":"text","text":"hello"})).unwrap()["story"].clone();
+        s.execute("style.paragraph.create", &json!({"name":"Body","chars":{"size":12}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":0,"focus":5})).unwrap();
+        s.execute("style.paragraph.apply", &json!({"name":"Body"})).unwrap();
+        s.execute("style.character.create", &json!({"name":"Emph","chars":{"underline":true}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":3})).unwrap();
+        s.execute("style.character.apply", &json!({"name":"Emph"})).unwrap();
+        s.execute("type.char", &json!({"size":48})).unwrap();
+        s.execute("style.paragraph.redefine", &json!({"name":"Body"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.styles.para("Body").unwrap().chars.size, Some(48.0));
+        s.execute("text.insert", &json!({"text":"A"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        let a = s.execute("type.selectionAttrs", &json!({})).unwrap();
+        assert_eq!(a["characterStyle"], "Emph");
+        assert_eq!(a["chars"]["underline"], true);
+        assert_eq!(a["chars"]["size"], 48.0);
+        s.execute("style.paragraph.edit", &json!({"name":"Body","chars":{"size":30}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        assert_eq!(s.execute("type.selectionAttrs", &json!({})).unwrap()["chars"]["size"], 30.0);
+    }
+
+    #[test]
+    fn redefine_character_keeps_the_pending_style_and_absorbs_typing_attrs() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let story = s.execute("frame.create", &json!({"rect":[36,36,300,200],"content":"text","text":"hello"})).unwrap()["story"].clone();
+        s.execute("style.character.create", &json!({"name":"Emph","chars":{"underline":true}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":3})).unwrap();
+        s.execute("style.character.apply", &json!({"name":"Emph"})).unwrap();
+        s.execute("type.char", &json!({"size":48})).unwrap();
+        s.execute("style.character.redefine", &json!({"name":"Emph"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.styles.char_style("Emph").unwrap().chars.size, Some(48.0));
+        s.execute("text.insert", &json!({"text":"A"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        let a = s.execute("type.selectionAttrs", &json!({})).unwrap();
+        assert_eq!(a["characterStyle"], "Emph");
+        assert_eq!(a["chars"]["underline"], true);
+        assert_eq!(a["chars"]["size"], 48.0);
+        s.execute("style.character.edit", &json!({"name":"Emph","chars":{"size":30}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        assert_eq!(s.execute("type.selectionAttrs", &json!({})).unwrap()["chars"]["size"], 30.0);
+    }
+
+    #[test]
+    fn redefine_paragraph_keeps_the_carets_clear_overrides_choice() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let story = s.execute("frame.create", &json!({"rect":[36,36,300,200],"content":"text","text":"hello"})).unwrap()["story"].clone();
+        s.execute("style.paragraph.create", &json!({"name":"Body","chars":{"size":12}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":0,"focus":5})).unwrap();
+        s.execute("style.paragraph.apply", &json!({"name":"Body"})).unwrap();
+        s.execute("type.char", &json!({"size":18})).unwrap();
+        s.execute("style.character.create", &json!({"name":"Emph","chars":{"underline":true}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":3})).unwrap();
+        s.execute("style.character.apply", &json!({"name":"Emph","clearOverrides":true})).unwrap();
+        s.execute("style.paragraph.redefine", &json!({"name":"Body"})).unwrap();
+        s.execute("text.insert", &json!({"text":"A"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        let a = s.execute("type.selectionAttrs", &json!({})).unwrap();
+        assert_eq!(a["characterStyle"], "Emph");
+        assert_eq!(a["chars"]["underline"], true);
+        assert_eq!(a["chars"]["size"], 12.0, "typing drops the override the caret cleared");
+    }
+
+    #[test]
+    fn redefine_paragraph_drops_stale_surrounding_overrides_the_pending_typing_changed() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let story = s.execute("frame.create", &json!({"rect":[36,36,300,200],"content":"text","text":"hello"})).unwrap()["story"].clone();
+        s.execute("style.paragraph.create", &json!({"name":"Body","chars":{"size":12}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":0,"focus":5})).unwrap();
+        s.execute("style.paragraph.apply", &json!({"name":"Body"})).unwrap();
+        s.execute("type.char", &json!({"size":18,"fill":"[Paper]"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":3})).unwrap();
+        s.execute("type.char", &json!({"fill":"[Black]"})).unwrap();
+        s.execute("style.paragraph.redefine", &json!({"name":"Body"})).unwrap();
+        s.execute("text.insert", &json!({"text":"A"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        let a = s.execute("type.selectionAttrs", &json!({})).unwrap();
+        assert_eq!(a["chars"]["fill"], "[Black]");
+        assert_eq!(a["chars"]["size"], 18.0);
+        s.execute("style.paragraph.edit", &json!({"name":"Body","chars":{"fill":"[Paper]"}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        assert_eq!(s.execute("type.selectionAttrs", &json!({})).unwrap()["chars"]["fill"], "[Paper]");
+    }
+
+    #[test]
+    fn redefine_paragraph_keeps_typing_attrs_that_override_the_pending_character_style() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let story = s.execute("frame.create", &json!({"rect":[36,36,300,200],"content":"text","text":"hello"})).unwrap()["story"].clone();
+        s.execute("style.paragraph.create", &json!({"name":"Body","chars":{"size":12}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":0,"focus":5})).unwrap();
+        s.execute("style.paragraph.apply", &json!({"name":"Body"})).unwrap();
+        s.execute("style.character.create", &json!({"name":"Emph","chars":{"size":20,"underline":true}})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":3})).unwrap();
+        s.execute("style.character.apply", &json!({"name":"Emph"})).unwrap();
+        s.execute("type.char", &json!({"size":48})).unwrap();
+        s.execute("style.paragraph.redefine", &json!({"name":"Body"})).unwrap();
+        s.execute("text.insert", &json!({"text":"A"})).unwrap();
+        s.execute("text.select", &json!({"story":story,"anchor":3,"focus":4})).unwrap();
+        let a = s.execute("type.selectionAttrs", &json!({})).unwrap();
+        assert_eq!(a["characterStyle"], "Emph");
+        assert_eq!(a["chars"]["underline"], true);
+        assert_eq!(a["chars"]["size"], 48.0);
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +455,15 @@ pub(super) fn redefine(s: &mut Session, p: &Value, paragraph: bool) -> Result<Va
         state.doc.styles.resolve_char(&paragraph_chars, &designcraft_doc::CharFormat { style: name.clone(), over: CharAttrs::default() })
     };
     let inherited = if paragraph { base_chars } else { current.clone() };
+    let pending = crate::cmd::text::live_typing_format(s);
+    let base_format =
+        if target.range.is_empty() { story.insert_format_at(target.range.start) } else { story.format_after(target.range.start) }.clone();
+    let pending_typing = pending.is_some() && cf != base_format;
+    let masked = if paragraph {
+        pending.as_ref().and_then(|f| f.chosen_style()).map(|name| state.doc.styles.char_style_attrs(name)).unwrap_or_default()
+    } else {
+        CharAttrs::default()
+    };
     // A named character style is an intentional layer, not a paragraph override to absorb.
     current.apply(&cf.over);
     let char_changes = inherited.delta(&current);
@@ -411,7 +531,9 @@ pub(super) fn redefine(s: &mut Session, p: &Value, paragraph: bool) -> Result<Va
         Ok(json!({"name":name}))
     });
     if result.is_ok() {
-        s.typing_format = None;
+        // The redefinition captured the pending attribute choices; keep only the caret's
+        // character style (and attributes it would mask) for what is typed next.
+        s.typing_format = pending.filter(|_| pending_typing).map(|f| f.after_redefine(&masked));
     }
     result
 }

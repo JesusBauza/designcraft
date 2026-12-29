@@ -1230,6 +1230,195 @@ mod tests {
         assert_eq!(old.tocs, s.doc().unwrap().doc.tocs);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, PartialEq)]
+    struct TocSnapshot {
+        story: StoryId,
+        text: String,
+        para_styles: Vec<String>,
+        runs: Vec<(String, String)>,
+        tocs: Vec<Toc>,
+        toc_styles: Vec<TocStyle>,
+        defs: Vec<(String, Option<ParagraphStyle>)>,
+        char_defs: Vec<(String, Option<designcraft_doc::CharacterStyle>)>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toc_snapshot(s: &Session) -> TocSnapshot {
+        let d = &s.doc().unwrap().doc;
+        let story = d.tocs[0].story;
+        let st = d.story(story).unwrap();
+        TocSnapshot {
+            story,
+            text: st.text.clone(),
+            para_styles: st.paras.iter().map(|f| f.style.clone()).collect(),
+            runs: toc_runs(s),
+            tocs: d.tocs.clone(),
+            toc_styles: d.toc_styles.clone(),
+            defs: ["TOC Entry", "Contents Title", "TOC Title", "TOC Level 1", "TOC Level 2"]
+                .into_iter()
+                .map(|n| (n.to_string(), d.styles.para(n).cloned()))
+                .collect(),
+            char_defs: ["Folio", "Dots"].into_iter().map(|n| (n.to_string(), d.styles.char_style(n).cloned())).collect(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn styled_runs(s: &Session, style: &str) -> Vec<String> {
+        toc_runs(s).into_iter().filter(|(_, st)| st == style).map(|(t, _)| t).collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_styled_runs(s: &Session) {
+        assert_eq!(styled_runs(s, "Folio"), vec!["1".to_string(), "1".to_string()]);
+        assert_eq!(styled_runs(s, "Dots"), vec![" — ".to_string(), " — ".to_string()]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn para_indent(s: &Session, name: &str) -> Option<f64> {
+        s.doc().unwrap().doc.styles.para(name).unwrap().para.left_indent
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_main_toc_fixture(s: &mut Session) {
+        s.execute("style.paragraph.create", &json!({"name": "TOC Entry", "para": {"leftIndent": 24}})).unwrap();
+        s.execute("style.paragraph.create", &json!({"name": "Contents Title", "para": {"leftIndent": 12}})).unwrap();
+        s.execute("style.character.create", &json!({"name": "Folio", "chars": {"fontStyle": "Bold"}})).unwrap();
+        s.execute("style.character.create", &json!({"name": "Dots", "chars": {"fill": "[Registration]"}})).unwrap();
+        s.execute(
+            "toc.style.save",
+            &json!({"name": "Main", "title": "In This Issue", "titleStyle": "Contents Title", "entries": [
+                {"style": "Head", "level": 1, "entryStyle": "TOC Entry", "pageNumberStyle": "Folio", "separatorStyle": "Dots", "separator": " — "},
+                {"style": "Sub", "level": 2},
+            ]}),
+        )
+        .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_initial_toc_layout(s: &Session) {
+        let lines = toc_lines(s);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], ("In This Issue".to_string(), "Contents Title".to_string()));
+        assert!(lines[1].0.contains("Alpha"), "{:?}", lines[1]);
+        assert!(lines[1].0.contains(" — "), "{:?}", lines[1]);
+        assert_eq!(lines[1].1, "TOC Entry");
+        assert!(lines[2].0.contains("Child"), "{:?}", lines[2]);
+        assert_eq!(lines[2].1, "TOC Level 2");
+        assert!(lines[3].0.contains("Beta"), "{:?}", lines[3]);
+        assert_eq!(lines[3].1, "TOC Entry");
+        assert_styled_runs(s);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_close_reopen(s: &mut Session, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        s.execute("file.saveAs", &json!({"path": path})).unwrap();
+        s.execute("file.close", &json!({})).unwrap();
+        s.execute("file.open", &json!({"path": path})).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_toc_definition(s: &TocSnapshot) {
+        assert_eq!(s.toc_styles.len(), 1);
+        assert_eq!(s.tocs[0].style.as_deref(), Some("Main"));
+        assert!(s.defs.iter().all(|(_, def)| def.is_some()), "all named styles exist: {:?}", s.defs);
+        let def = |name: &str| s.defs.iter().find(|(n, _)| n == name).unwrap().1.clone().unwrap();
+        assert_eq!(def("TOC Entry").para.left_indent, Some(24.0));
+        assert_eq!(def("Contents Title").para.left_indent, Some(12.0));
+        assert_eq!(def("TOC Level 2").para.left_indent, Some(30.0));
+        assert!(s.char_defs.iter().all(|(_, def)| def.is_some()), "all named character styles exist: {:?}", s.char_defs);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_reopened_toc(s: &Session) {
+        let lines = toc_lines(s);
+        assert_eq!(lines[0], ("In This Issue".to_string(), "Contents Title".to_string()));
+        assert_eq!(lines[1].1, "TOC Entry");
+        assert_eq!(lines[2].1, "TOC Level 2");
+        assert_eq!(lines[3].1, "TOC Entry");
+        assert_styled_runs(s);
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.tocs[0].style.as_deref(), Some("Main"));
+        assert_eq!(d.tocs[0].entries[0].entry_style.as_deref(), Some("TOC Entry"));
+        assert_eq!(d.tocs[0].entries[0].page_number_style.as_deref(), Some("Folio"));
+        assert_eq!(d.tocs[0].entries[0].separator_style.as_deref(), Some("Dots"));
+        assert_eq!(d.tocs[0].entries[0].separator.as_deref(), Some(" — "));
+        assert_eq!(d.tocs[0].entries[1].entry_style, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edit_alpha_heading_and_update(s: &mut Session, toc_story: StoryId) {
+        let heading = {
+            let d = &s.doc().unwrap().doc;
+            d.stories.iter().find(|(id, st)| **id != toc_story && st.text.starts_with("Alpha")).map(|(id, _)| *id).unwrap()
+        };
+        s.execute("story.replaceRange", &json!({"story": heading.0, "start": 0, "end": 5, "text": "Changed"})).unwrap();
+        let updated = s.execute("toc.update", &json!({})).unwrap();
+        assert_eq!(updated["entries"], 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_updated_toc(s: &Session, before: &TocSnapshot, after: &TocSnapshot) {
+        assert_eq!(after.story, before.story);
+        assert!(after.text.contains("Changed"), "{}", after.text);
+        assert!(!after.text.contains("Alpha"), "{}", after.text);
+        assert_eq!(after.para_styles, before.para_styles);
+        assert_eq!(after.tocs, before.tocs);
+        assert_eq!(after.toc_styles, before.toc_styles);
+        assert_eq!(after.defs, before.defs);
+        assert_eq!(after.char_defs, before.char_defs);
+        let expected_runs: Vec<(String, String)> =
+            before.runs.iter().map(|(text, style)| (text.replace("Alpha", "Changed"), style.clone())).collect();
+        assert_eq!(after.runs, expected_runs);
+        assert_eq!(after.tocs[0].style.as_deref(), Some("Main"));
+        let lines = toc_lines(s);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], ("In This Issue".to_string(), "Contents Title".to_string()));
+        assert!(lines[1].0.contains("Changed"), "{:?}", lines[1]);
+        assert!(lines[1].0.contains(" — "), "{:?}", lines[1]);
+        assert_eq!(lines[1].1, "TOC Entry");
+        assert_eq!(lines[2].1, "TOC Level 2");
+        assert_eq!(lines[3].1, "TOC Entry");
+        assert_styled_runs(s);
+        assert_eq!(para_indent(s, "TOC Level 2"), Some(30.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn document_toc_entries_and_styles_survive_native_save_reopen_and_update() {
+        let (mut s, page) = doc_with(&[("Alpha", "Head"), ("Child", "Sub"), ("Beta", "Head")]);
+        prepare_main_toc_fixture(&mut s);
+        let generated = s.execute("toc.generate", &json!({"style": "Main", "page": page})).unwrap();
+        let toc_story = StoryId(generated["story"].as_u64().unwrap());
+        assert_eq!(generated["entries"], 3);
+        assert_initial_toc_layout(&s);
+
+        // Customizing a generated style survives a later update.
+        s.execute("style.paragraph.edit", &json!({"name": "TOC Level 2", "para": {"leftIndent": 30}})).unwrap();
+        s.execute("toc.update", &json!({})).unwrap();
+        assert_eq!(para_indent(&s, "TOC Level 2"), Some(30.0));
+        assert_eq!(s.doc().unwrap().doc.tocs[0].story, toc_story);
+        assert_eq!(toc_lines(&s)[2].1, "TOC Level 2");
+
+        let before = toc_snapshot(&s);
+        assert_toc_definition(&before);
+
+        // Native save, close and reopen keeps the table, its styles and the saved TOC style.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toc-roundtrip.designcraft");
+        save_close_reopen(&mut s, &path);
+        assert_eq!(toc_snapshot(&s), before);
+        assert_reopened_toc(&s);
+        s.doc().unwrap().doc.check().unwrap();
+
+        // Updating after reopen follows an edited heading and keeps the paragraph and character styles.
+        edit_alpha_heading_and_update(&mut s, toc_story);
+        let after = toc_snapshot(&s);
+        assert_updated_toc(&s, &before, &after);
+        s.doc().unwrap().doc.check().unwrap();
+    }
+
     /// `p` with the TOC page added when it is an object and has none.
     fn merge(p: &Value, page: usize) -> Value {
         let mut p = p.clone();

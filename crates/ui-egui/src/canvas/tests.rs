@@ -4168,6 +4168,48 @@ fn ime_delete_and_commit_are_one_undo_step() {
     assert_eq!(story_text(&mut app, &sid), "ab");
 }
 
+/// macOS Korean 2-Set never marks text: each key replaces the previous syllable or jamo with
+/// delete-surrounding-bytes plus a commit, and key r also commits its own "ㄱ" in the same
+/// batch. Losing the key's own text or deleting past the committed syllable loses "한" or the
+/// "ㄱ" it carries into the next syllable.
+///
+/// This is an app-side guard that feeds synthetic `egui` IME events through `ime_frame`, so it
+/// bypasses winit and passes even on the old winit rev; it is NOT the regression test for the
+/// winit bug (that is the winit fork's own `tests/ime_patches.rs`, guarding W40).
+///
+/// The batches below are whole frames, as the OS delivers them. If a `DeleteSurroundingBytes`
+/// arrives in one frame and its `Commit` in the next, `finish_pending_ime_delete` applies the
+/// delete as its own step (two undo steps instead of one) — a known risk of the multi-frame
+/// split, not what this test exercises.
+#[test]
+fn apple_korean_replaces_the_last_syllable_without_losing_the_previous_one() {
+    let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::test_window::context();
+    let sid = typing_app(&mut app, &ctx, "");
+    let delete = || egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 3, after_bytes: 0 });
+    let commit = |t: &str| egui::Event::Ime(egui::ImeEvent::Commit(t.into()));
+    let steps = [
+        ("한", 1, vec![delete(), commit("한")]),
+        ("한ㄱ", 2, vec![delete(), commit("한"), commit("ㄱ")]),
+        ("한그", 1, vec![delete(), commit("그")]),
+        ("한글", 1, vec![delete(), commit("글")]),
+    ];
+    let mut before = app.session.doc().unwrap().history.undo.len();
+    for (expected, added, events) in steps {
+        ime_frame(&mut app, &ctx, events).expect("a text caret");
+        assert_eq!(story_text(&mut app, &sid), expected);
+        assert!(!app.session.tool_composing(), "committed text is not marked as composing");
+        let after = app.session.doc().unwrap().history.undo.len();
+        assert_eq!(after, before + added, "frame B journals the no-op replace and the insert of ㄱ");
+        before = after;
+    }
+    // Undo of the inserted ㄱ, then of the no-op replace (text stays 한), then of frame A's 한.
+    for expected in ["한그", "한ㄱ", "한", "한", ""] {
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(story_text(&mut app, &sid), expected);
+    }
+}
+
 /// The input method's Commit for a composition a click ended earlier in the same event batch
 /// must not type the marked text again at the clicked caret.
 #[test]
@@ -4407,6 +4449,7 @@ fn hidden_marks_paint_at_any_zoom() {
         '\u{200B}',
         '\u{AD}',
         '\u{200C}',
+        '\u{200D}',
         '\u{200E}',
         '\u{200F}',
         '\t',
@@ -4423,7 +4466,7 @@ fn hidden_marks_paint_at_any_zoom() {
         text.push(c);
     }
     text.push_str("\npqr");
-    let (_, sid) = doc.add_text_frame(SpreadRef::Doc(0), DRect::new(36.0, 36.0, 336.0, 336.0), layer, &text, Default::default()).unwrap();
+    let (first_frame, sid) = doc.add_text_frame(SpreadRef::Doc(0), DRect::new(36.0, 36.0, 336.0, 336.0), layer, &text, Default::default()).unwrap();
     // Tracked-deleted text is drawn as hidden text.
     let q = text.find("pqr").unwrap() + 1;
     doc.story_mut(sid).unwrap().format_chars(q..q + 2, |f| f.over.change = Some(designcraft_doc::ChangeMark::Deleted));
@@ -4433,6 +4476,19 @@ fn hidden_marks_paint_at_any_zoom() {
         doc.add_text_frame(SpreadRef::Doc(0), rect, layer, &format!("a{c}\nb"), Default::default()).unwrap();
     }
     let layout = CanvasLayout::new(&doc, false);
+    let (joiner_mark, mark_xf) = {
+        let story_text = doc.story(sid).unwrap().text.clone();
+        let cs = app.session.cache.get(&doc, sid, None);
+        let mark = compose::hidden::frame_marks(&story_text, &cs.frames[0])
+            .into_iter()
+            .find(|m| m.kind == MarkKind::Joiner)
+            .expect("the zero-width joiner has a line mark");
+        let loc = doc.find(first_frame).expect("the first frame is in the document");
+        let it = doc.item(first_frame).expect("the first frame is in the document");
+        let slot = layout.slot(loc.spread).expect("the first frame's spread is laid out");
+        let xf = slot.xf * doc.parent_xf(&loc) * doc.text_xf(it);
+        (mark, xf)
+    };
 
     // Every kind is drawn.
     let xf = Xf::new(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)), &View::default());
@@ -4446,6 +4502,7 @@ fn hidden_marks_paint_at_any_zoom() {
         MarkKind::DiscretionaryHyphen,
         MarkKind::DottedLine,
         MarkKind::NonJoiner,
+        MarkKind::Joiner,
         MarkKind::Tab,
         MarkKind::RightIndentTab,
         MarkKind::IndentHere,
@@ -4492,6 +4549,7 @@ fn hidden_marks_paint_at_any_zoom() {
             MarkKind::HyphenBar
                 | MarkKind::Pilcrow
                 | MarkKind::DottedLine
+                | MarkKind::Joiner
                 | MarkKind::TableAnchor
                 | MarkKind::LeftToRightMark
                 | MarkKind::RightToLeftMark
@@ -4504,9 +4562,17 @@ fn hidden_marks_paint_at_any_zoom() {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw_hidden_characters(&app, ui.painter(), &xf, &doc, &layout));
         out.textures_delta.clear();
         let mut glyphs = 0;
+        let mut joiner_rings = 0;
+        let mut rings: Option<egui::Rect> = None;
         for s in &out.shapes {
             let r = s.shape.visual_bounding_rect();
             assert!(r.min.is_finite() && r.max.is_finite(), "{:?}", s.shape);
+            if let egui::Shape::Circle(c) = &s.shape
+                && c.stroke.width > 0.0
+            {
+                joiner_rings += 1;
+                rings = Some(rings.map_or(r, |b| b.union(r)));
+            }
             if let egui::Shape::Text(t) = &s.shape {
                 let g = t.galley.rows.first().and_then(|r| r.glyphs.first());
                 if g.is_some_and(|g| ('\u{F100}'..='\u{F1FF}').contains(&g.chr)) {
@@ -4516,6 +4582,16 @@ fn hidden_marks_paint_at_any_zoom() {
             }
         }
         assert_eq!(glyphs, from_font, "zoom {zoom}: every font mark lays out a glyph of its own");
+        assert_eq!(joiner_rings, 2, "zoom {zoom}: the zero-width joiner draws its two rings");
+        let mark_start = xf.to_screen(mark_xf * Point::new(joiner_mark.x, joiner_mark.baseline));
+        let mark_em = (xf.to_screen(mark_xf * Point::new(joiner_mark.x, joiner_mark.baseline - joiner_mark.em)) - mark_start).length();
+        let s = mark_em.clamp(12.0, 200.0);
+        let expected = egui::pos2(mark_start.x + 0.15 * s, mark_start.y - 0.26 * s);
+        let centre = rings.expect("the joiner rings have bounds").center();
+        assert!(
+            (centre - expected).length() <= 0.02 * s + 0.5,
+            "zoom {zoom}: the joiner rings are centred at {centre:?}, but its mark places them at {expected:?} (mark at {mark_start:?}, em {mark_em})"
+        );
     }
 }
 

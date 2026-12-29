@@ -530,6 +530,39 @@ fn closing_with_save_writes_the_file_then_closes() {
     assert!(written > saved, "the second frame was saved ({saved} → {written} bytes)");
 }
 
+/// Saving a dirty detached document from the close dialog attaches it to the main window first, so
+/// the save writes that document's content, not the other open document's.
+#[test]
+fn closing_with_save_reattaches_a_detached_document_before_saving() {
+    let mut app = DesignApp::new(designcraft_engine::Session::new(), Services::default());
+    app.run("file.new", json!({"title": "A"})).unwrap();
+    let uid = app.session.documents()[0].uid;
+    app.run("frame.create", json!({"rect": [36, 36, 136, 136]})).unwrap();
+    let path = std::env::temp_dir().join(format!("designcraft-detached-close-test-{}.designcraft", std::process::id()));
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = std::fs::metadata(&path).unwrap().len();
+    // Dirty A again, then open B (clean) and detach A.
+    app.run("frame.create", json!({"rect": [200, 200, 300, 300]})).unwrap();
+    app.run("file.new", json!({"title": "B"})).unwrap();
+    let b_uid = app.session.documents()[1].uid;
+    app.run("window.detachDocument", json!({"uid": uid})).unwrap();
+    assert_eq!(app.detached, Some(uid));
+    assert_eq!(app.session.active().map(|d| d.uid), Some(b_uid), "B stays active");
+    menus::close_document(&mut app, Some(0));
+    assert_eq!(app.ui.dialog.as_ref().map(|d| d.id.as_str()), Some("closeDocument"));
+    dialogs::confirm(&mut app).unwrap();
+    assert_eq!(app.detached, None, "the detached document was attached to save and close it");
+    assert_eq!(app.session.documents().len(), 1, "A closed after saving");
+    assert_eq!(app.session.documents()[0].uid, b_uid);
+    let written = std::fs::metadata(&path).unwrap().len();
+    assert!(written > saved, "A's later edit was saved ({saved} → {written} bytes)");
+    // The saved file holds A's two frames, not B's empty document.
+    let mut check = designcraft_engine::Session::new();
+    check.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(check.documents()[0].doc.spreads.iter().flat_map(|sp| &sp.items).count(), 2);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Save on a document that has no file opens the file picker; cancelling it must not close the
 /// document. (No picker service here: the same as cancelling.)
 #[test]

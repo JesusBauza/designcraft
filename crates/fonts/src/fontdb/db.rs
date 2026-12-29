@@ -59,7 +59,15 @@ impl FontDb {
             #[cfg(not(target_arch = "wasm32"))]
             styles_tried: RwLock::new(HashMap::new()),
             font_dirs,
-            font_files: Vec::new,
+            font_files: || Some(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            visible_paths: RwLock::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_lock: Mutex::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog_gate: RwLock::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            change_stamp: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             cataloged: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -83,7 +91,10 @@ impl FontDb {
     /// Process-wide database: the bundled fonts, then the installed system fonts (the font
     /// folders' and the platform's other font files, see [`platform_font_files`]), cataloged the
     /// first time a lookup by family name needs them (or ahead of time by
-    /// [`FontDb::scan_in_background`]).
+    /// [`FontDb::scan_in_background`]). On macOS a complete, non-empty CoreText list filters the
+    /// font menus ([`ScopedFonts::family_infos`]) to the fonts it names; lookups still resolve the
+    /// others. [`FontDb::fonts_changed`] and [`FontDb::platform_fonts_changed`] report cheap
+    /// metadata changes for automatic reloads.
     pub fn global() -> &'static FontDb {
         static DB: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
         DB.get_or_init(|| FontDb { font_files: platform_font_files, ..FontDb::with_font_dirs(system_font_dirs()) })
@@ -91,6 +102,32 @@ impl FontDb {
 
     pub(super) fn read_faces(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<FontFace>>> {
         self.faces.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Is the installed font file at `p` among those the platform's complete list names (or is
+    /// nothing filtered)? Checks the raw visible and hidden catalog paths first, then canonicalizes
+    /// `p`, falling back to it as written.
+    pub(super) fn path_visible(&self, p: &std::path::Path) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let set = self.visible_paths.read().unwrap_or_else(PoisonError::into_inner).clone();
+            let Some(set) = set else { return true };
+            set.contains(p)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = p;
+            true
+        }
+    }
+
+    /// Is `f` visible in the font menus? Own, bundled, added and document fonts are; an installed
+    /// face is visible when its file is (see [`FontDb::path_visible`]).
+    pub(super) fn face_visible(&self, f: &FontFace) -> bool {
+        match &f.source {
+            FontSource::Installed(p) => self.path_visible(p),
+            _ => true,
+        }
     }
 
     /// The system font catalog, scanned first if it hasn't been yet.

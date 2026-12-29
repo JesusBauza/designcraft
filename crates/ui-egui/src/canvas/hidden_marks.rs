@@ -71,7 +71,7 @@ fn glyph_for(kind: &MarkKind) -> Option<(char, f32)> {
         Destination => g(0xF11D, 0.0),
         Anchored => g(0xF11F, 0.0),
         Hidden => g(0xF120, 0.0),
-        HyphenBar | Pilcrow | DottedLine | TableAnchor | LeftToRightMark | RightToLeftMark | Tint => None,
+        HyphenBar | Pilcrow | DottedLine | Joiner | TableAnchor | LeftToRightMark | RightToLeftMark | Tint => None,
     }
 }
 
@@ -152,6 +152,14 @@ pub(super) fn paint(painter: &egui::Painter, m: &ScreenMark) {
             while v < 0.50 {
                 painter.add(Shape::circle_filled(pt(o, 0.0, v), r, col));
                 v += 0.12;
+            }
+        }
+        MarkKind::Joiner => {
+            // A small chain link at the x-height: two overlapping rings, distinct from the non-joiner's chevron.
+            let w = (0.03 * s).max(1.1);
+            let r = 0.075 * s;
+            for u in [0.085, 0.215] {
+                painter.add(Shape::circle_stroke(pt(o, u, 0.26), r, Stroke::new(w, col)));
             }
         }
         MarkKind::TableAnchor => {

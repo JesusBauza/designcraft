@@ -1009,6 +1009,10 @@ pub struct Session {
     pub(crate) link_checks: cmd::LinkListChecks,
     /// Per-nesting-level history rollback logs while [`Session::guarded`] is active.
     pub(crate) guard_history: Vec<guard::GuardFrame>,
+    /// Bumped by every [`Session::recompose_after_font_change`] (a `font.reload`, explicit or
+    /// nested in a script, or the UI's font watcher) so the UI notices engine-run reloads that
+    /// bypass its command hook.
+    font_reload_generation: u64,
     /// The background image loads [`Session::refresh_outlines`] last saw
     /// (`designcraft_render::images::generation`).
     outline_images: u64,
@@ -1070,6 +1074,7 @@ impl Session {
             copied_tracks: None,
             link_checks: Default::default(),
             guard_history: Vec::new(),
+            font_reload_generation: 0,
             outline_images: 0,
             outlines_deferred: false,
             color: Default::default(),
@@ -1203,6 +1208,21 @@ impl Session {
     pub fn doc_mut(&mut self) -> Result<&mut DocState> {
         self.active_mut().ok_or(EngineError::NoDocument)
     }
+    /// The font database reloaded fonts outside an edit (automatic change detection or
+    /// `font.reload`): let go of layout composed with the old faces and mark every open document
+    /// to draw again. Not an edit: undo history and documents are untouched.
+    pub fn recompose_after_font_change(&mut self) {
+        self.font_reload_generation = self.font_reload_generation.wrapping_add(1);
+        self.cache = Arc::new(Cache::new());
+        for st in &mut self.docs {
+            st.bump_revision();
+        }
+    }
+    /// How many times this session recomposed after a font change; the UI compares it across
+    /// ticks to notice a `font.reload` run inside the session (e.g. by `script.run`).
+    pub fn font_reload_generation(&self) -> u64 {
+        self.font_reload_generation
+    }
     /// Release the transient Find/Change domain when its caller starts or closes a search.
     pub fn reset_find_scope(&mut self) {
         self.find_context = None;
@@ -1248,6 +1268,72 @@ impl Session {
             self.sync_tool_doc();
             self.sync_color();
         }
+    }
+    /// Reorder the open documents to match `order`, a permutation of their uids. The same
+    /// document stays active; revisions, dirty flags, selections and histories are untouched.
+    /// An order that is not a permutation of the open documents is refused and nothing changes.
+    pub fn reorder_documents(&mut self, order: &[u64]) -> Result<()> {
+        let n = self.docs.len();
+        if order.len() != n {
+            return Err(crate::cmd::bad("file.reorder", format!("`order` lists {} uids; {n} documents are open", order.len())));
+        }
+        let mut seen = vec![false; n];
+        let mut old_of_uid: Vec<(u64, usize)> = Vec::with_capacity(n);
+        for &uid in order {
+            let Some(old) = self.docs.iter().position(|d| d.uid == uid) else {
+                return Err(crate::cmd::bad("file.reorder", format!("no open document has uid {uid}")));
+            };
+            if seen[old] {
+                return Err(crate::cmd::bad("file.reorder", format!("uid {uid} is listed more than once")));
+            }
+            seen[old] = true;
+            old_of_uid.push((uid, old));
+        }
+        if seen.iter().any(|s| !s) {
+            return Err(crate::cmd::bad("file.reorder", "`order` must list every open document"));
+        }
+        let active_uid = self.active.and_then(|i| self.docs.get(i)).map(|d| d.uid);
+        let mut slots: Vec<Option<DocState>> = self.docs.drain(..).map(Some).collect();
+        let mut docs = Vec::with_capacity(n);
+        for (_, old) in old_of_uid {
+            if let Some(d) = slots.get_mut(old).and_then(Option::take) {
+                docs.push(d);
+            }
+        }
+        self.docs = docs;
+        self.active = active_uid.and_then(|u| self.docs.iter().position(|d| d.uid == u));
+        Ok(())
+    }
+    /// Clear the active document without closing it: stop its data preview, unload the place
+    /// cursor, reset the find scope, and let the tool and colour state follow no document. Used
+    /// when the last main-window document is detached into the second window.
+    pub fn clear_active(&mut self) {
+        if self.active.is_some() {
+            if let Err(e) = self.end_composition() {
+                log::warn!("ending the IME composition: {e}");
+            }
+            self.stop_data_preview();
+            self.unload_place_cursor();
+        }
+        self.reset_find_scope();
+        self.active = None;
+        self.sync_tool_doc();
+        self.sync_color();
+    }
+    /// Make the document at `index` active for one pass without [`Self::set_active`]'s session
+    /// side effects (the IME composition, place cursor, data preview, find scope, tool and colour
+    /// state), answering the previous active index. An `index` past the open documents makes none
+    /// active. The document's pasteboards are refreshed as it becomes visible, noting its layout
+    /// for [`Self::view_shifts`] when they changed. The caller restores the previous value after
+    /// the pass. Used by the second window to draw a document that is not the main window's active
+    /// one.
+    pub fn swap_active(&mut self, index: Option<usize>) -> Option<usize> {
+        let next = index.filter(|&i| i < self.docs.len());
+        let previous = std::mem::replace(&mut self.active, next);
+        if let Some(i) = next {
+            self.refresh_pasteboards_of(i);
+        }
+        previous
     }
     /// Run `f` with document `i` active and make the document that was active active again after,
     /// with the find scope it had. For a command's own edits in another document: none of
@@ -1757,6 +1843,7 @@ impl Session {
             return;
         }
         let mut d = (*st.doc).clone();
+        let mut pruned = false;
         if overset {
             let _ = cmd::place_text_autoflow(&mut d, sid, 500, "Smart Text Reflow", true);
             // The rest fits on no page: no new revision or undo step for it.
@@ -1764,10 +1851,15 @@ impl Session {
                 return;
             }
         } else {
-            // Drop the last pages while all they hold is empty frames of the story.
+            // Drop the last pages while all they hold is empty frames of the story. Only pages
+            // autoflow added: pages created with the document are not removable capacity.
             while let Some(story) = d.story(sid) {
                 let Some(&last) = story.frames.last() else { break };
                 let Some(page) = d.page_of_item(last) else { break };
+                let Some(pid) = d.page(page).map(|p| p.id) else { break };
+                if !d.settings.reflow_added_pages.contains(&(pid, sid)) {
+                    break;
+                }
                 let cs = designcraft_compose::compose_story(&d, sid, &Default::default());
                 let on_page: Vec<_> =
                     d.spreads.iter().flat_map(|sp| sp.items.iter()).map(|i| i.id).filter(|id| d.page_of_item(*id) == Some(page)).collect();
@@ -1778,6 +1870,10 @@ impl Session {
                 if on_page.iter().any(|id| d.remove_item(*id).is_err()) || d.delete_pages(&[page]).is_err() {
                     break;
                 }
+                pruned = true;
+            }
+            if !pruned {
+                return;
             }
         }
         if let Some(st) = self.active_mut() {

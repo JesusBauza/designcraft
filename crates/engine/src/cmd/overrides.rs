@@ -366,4 +366,82 @@ mod tests {
         assert_eq!(s.doc().unwrap().doc.page_of_item(c), Some(2));
         s.doc().unwrap().doc.check().unwrap();
     }
+
+    /// An item overridden from a parent page sized independently of the document pages (#1620)
+    /// survives native save/reopen, and the reopened override can still be removed or detached.
+    #[test]
+    fn override_and_resized_parent_page_survive_native_save_reopen() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 2, "facingPages": false, "width": 400.0, "height": 400.0})).unwrap();
+        let parent = s.doc().unwrap().doc.parents[0].id.0;
+        s.execute("layout.parentPageSize", &json!({"parent": parent, "page": 0, "width": 600.0, "height": 500.0})).unwrap();
+        let on_parent = |s: &mut Session, rect: [f64; 4]| {
+            let r = s.execute("frame.create", &json!({"spread": {"kind": "parent", "index": 0}, "rect": rect, "content": "unassigned"})).unwrap();
+            ItemId(r["id"].as_u64().unwrap())
+        };
+        let parent_item = on_parent(&mut s, [72.0, 72.0, 300.0, 200.0]);
+        // On the widened part of the parent page, beyond the document page's right edge.
+        let wide_item = on_parent(&mut s, [450.0, 72.0, 560.0, 200.0]);
+        s.execute("layout.pages.applyParent", &json!({"pages": [1], "parent": parent})).unwrap();
+        let r = s.execute("layout.overrideParentItems", &json!({"page": 1})).unwrap();
+        let copies: Vec<ItemId> = r["ids"].as_array().unwrap().iter().map(|v| ItemId(v.as_u64().unwrap())).collect();
+        assert_eq!(copies.len(), 2, "both resized parent page items show on page 1");
+        let d = s.doc().unwrap().doc.clone();
+        let copy = copies
+            .iter()
+            .copied()
+            .find(|c| d.item(*c).is_some_and(|it| it.overrides == Some(parent_item)))
+            .expect("the parent item has an override copy");
+        let before = d.as_ref().clone();
+        let copy_bounds = before.item(copy).unwrap().bounds();
+        let parent_bounds = before.item(parent_item).unwrap().bounds();
+        assert_eq!(before.page_of_item(copy), Some(1));
+
+        let reopened = crate::cmd::from_bytes(&crate::cmd::to_bytes(&before).unwrap()).unwrap();
+        assert_eq!((reopened.parents[0].pages[0].width, reopened.parents[0].pages[0].height), (600.0, 500.0));
+        let page = reopened.page(1).unwrap();
+        assert_eq!((page.width, page.height), (400.0, 400.0));
+        let copy_after = reopened.item(copy).unwrap();
+        assert_eq!(copy_after.overrides, Some(parent_item));
+        assert_eq!(copy_after.bounds(), copy_bounds);
+        assert_eq!(reopened.page_of_item(copy), Some(1));
+        assert_eq!(reopened.item(parent_item).unwrap().bounds(), parent_bounds);
+        let (si, pi) = reopened.page_loc(1).unwrap();
+        assert!(reopened.spreads[si].pages[pi].overridden.contains(&parent_item));
+        assert!(reopened.spreads[si].pages[pi].overridden.contains(&wide_item));
+        reopened.check().unwrap();
+
+        // The IDML round trip keeps the independently sized parent page, the document page and the override pair.
+        let idml = designcraft_idml::import_idml(&designcraft_idml::export_idml(&before)).unwrap();
+        assert_eq!((idml.parents[0].pages[0].width, idml.parents[0].pages[0].height), (600.0, 500.0));
+        let page = idml.page(1).unwrap();
+        assert_eq!((page.width, page.height), (400.0, 400.0));
+        let (si, pi) = idml.page_loc(1).unwrap();
+        let parent_ids: Vec<ItemId> = idml.parents[0].items.iter().map(|it| it.id).collect();
+        let local: Vec<ItemId> = idml.spreads[si].items.iter().filter_map(|it| it.overrides).collect();
+        assert_eq!(local.len(), 2);
+        for overridden in local {
+            assert!(parent_ids.contains(&overridden));
+            assert!(idml.spreads[si].pages[pi].overridden.contains(&overridden));
+        }
+        idml.check().unwrap();
+
+        // The reopened overrides can still be removed and detached, including the one off the page's edge.
+        let mut s2 = Session::new();
+        s2.add_document(crate::DocState::new(reopened, None));
+        let r = s2.execute("layout.removeOverrides", &json!({"page": 1})).unwrap();
+        assert_eq!(r["removed"], 2);
+        assert!(s2.doc().unwrap().doc.item(copy).is_none());
+        let (si, pi) = s2.doc().unwrap().doc.page_loc(1).unwrap();
+        assert!(s2.doc().unwrap().doc.spreads[si].pages[pi].overridden.is_empty());
+        let r = s2.execute("layout.overrideParentItems", &json!({"page": 1})).unwrap();
+        let again: Vec<ItemId> = r["ids"].as_array().unwrap().iter().map(|v| ItemId(v.as_u64().unwrap())).collect();
+        assert_eq!(again.len(), 2, "the parent items show again after removing overrides");
+        s2.execute("layout.detachAll", &json!({"page": 1})).unwrap();
+        let d2 = &s2.doc().unwrap().doc;
+        for id in &again {
+            assert_eq!(d2.item(*id).unwrap().overrides, None);
+        }
+        d2.check().unwrap();
+    }
 }

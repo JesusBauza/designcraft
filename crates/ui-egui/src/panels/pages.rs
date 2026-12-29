@@ -914,6 +914,25 @@ pub(crate) fn explicit_selection(app: &DesignApp, doc: &designcraft_doc::Documen
     if indices.is_empty() { None } else { Some(indices) }
 }
 
+/// The absolute page index the Pages panel explicitly selected for pasting: the selection's anchor
+/// page (the range anchor, often the first or current page) while it survives, else its first
+/// selected page. None while editing parents, with no document or explicit selection, or when no
+/// selected page still resolves.
+pub(crate) fn paste_target_page(app: &DesignApp) -> Option<usize> {
+    let st = app.session.active()?;
+    if st.editing_parents {
+        return None;
+    }
+    let indices = explicit_selection(app, &st.doc)?;
+    if indices.is_empty() {
+        return None;
+    }
+    let sel = app.ui.pages_selection.as_ref().filter(|s| s.uid == st.uid && s.identity_epoch == st.identity_epoch)?;
+    let anchor =
+        sel.anchor.filter(|&id| page_survives(st, sel.removal_seq, id)).and_then(|id| page_index_of(&st.doc, id)).filter(|idx| indices.contains(idx));
+    anchor.or_else(|| indices.first().copied())
+}
+
 /// Selected 0-based page indices in the Pages panel; falls back to `[cur]` when no explicit
 /// selection is active (unless editing parents).
 pub(super) fn selected_pages(app: &DesignApp, doc: &designcraft_doc::Document, cur: usize, editing_parents: bool) -> Vec<usize> {

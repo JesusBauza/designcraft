@@ -797,6 +797,13 @@ pub struct DocSettings {
     /// document.
     #[serde(skip_serializing_if = "ComposeUsing::is_both")]
     pub compose_using: ComposeUsing,
+    /// `(page, story)` pairs for pages autoflow added for that story (Smart Text Reflow,
+    /// `file.place`/`text.thread` with autoflow); Smart Text Reflow may prune a page only for
+    /// the story it was added for. Recorded with the document so a reopened document keeps them.
+    /// Pages created with the document are never in it. Empty sets are not written; formats that
+    /// do not carry it (IDML) keep every page conservatively.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub reflow_added_pages: std::collections::BTreeSet<(PageId, StoryId)>,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -979,6 +986,7 @@ impl Default for DocSettings {
             epub_split: EpubSplit::Off,
             output: DocOutput::default(),
             compose_using: ComposeUsing::Both,
+            reflow_added_pages: Default::default(),
         }
     }
 }

@@ -23,6 +23,8 @@ pub enum MarkKind {
     DottedLine,
     /// A small chevron above the line (non-joiner).
     NonJoiner,
+    /// A small link of two rings at the x-height (zero-width joiner), distinct from `NonJoiner`.
+    Joiner,
     /// A double chevron (tab).
     Tab,
     /// A bar with a chevron pointing at it (right indent tab).
@@ -88,6 +90,7 @@ impl MarkKind {
         matches!(
             self,
             NonJoiner
+                | Joiner
                 | DiscretionaryHyphen
                 | DottedLine
                 | IndentHere
@@ -113,6 +116,12 @@ const POINT_WIDTH: f64 = 0.4;
 /// How far above its baseline the middle of a mark's ink sits, in ems (about half the x-height,
 /// where the space dot is).
 pub const MARK_MIDDLE_EM: f64 = 0.25;
+
+/// Where a character after the first of a shaped glyph's cluster sits: after the glyph's advance
+/// left to right, at its left edge right to left (the caret before an RTL glyph is at its right edge).
+fn cluster_following_x(g: &crate::PlacedGlyph) -> f64 {
+    if g.rtl { g.x } else { g.x + g.adv }
+}
 
 /// One mark in frame inner space.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +178,7 @@ pub fn mark_for(c: char) -> Option<MarkKind> {
         '\u{200B}' => Some(DottedLine),
         shape::SOFT_HYPHEN => Some(DiscretionaryHyphen),
         '\u{200C}' => Some(NonJoiner),
+        '\u{200D}' => Some(Joiner),
         '\u{200E}' => Some(LeftToRightMark),
         '\u{200F}' => Some(RightToLeftMark),
         '\t' => Some(Tab),
@@ -219,15 +229,31 @@ pub fn line_marks(text: &str, l: &Line) -> Vec<HiddenMark> {
         if g.hidden_text && was_hidden {
             continue;
         }
-        let kind = if g.hidden_text { Some(MarkKind::Hidden) } else { mark_for(text.get(g.byte..).and_then(|t| t.chars().next()).unwrap_or('\0')) };
-        let Some(kind) = kind else { continue };
-        let adv = if kind.is_point() { 0.0 } else { g.adv };
-        let mut x = g.x;
-        if kind.is_point() {
-            stack = if (stack.0 - g.x).abs() < 1e-6 { (g.x, stack.1 + 1) } else { (g.x, 0) };
-            x += f64::from(stack.1) * POINT_SPACING * em;
+        let first = if g.hidden_text { Some(MarkKind::Hidden) } else { mark_for(text.get(g.byte..).and_then(|t| t.chars().next()).unwrap_or('\0')) };
+        let mut emit = |byte: usize, base_x: f64, kind: MarkKind| {
+            let adv = if kind.is_point() { 0.0 } else { g.adv };
+            let mut x = base_x;
+            if kind.is_point() {
+                stack = if (stack.0 - base_x).abs() < 1e-6 { (base_x, stack.1 + 1) } else { (base_x, 0) };
+                x += f64::from(stack.1) * POINT_SPACING * em;
+            }
+            out.push(HiddenMark { kind, x, adv, baseline, em, byte, along: UPRIGHT });
+        };
+        if let Some(kind) = first {
+            emit(g.byte, g.x, kind);
         }
-        out.push(HiddenMark { kind, x, adv, baseline, em, byte: g.byte, along: UPRIGHT });
+        if !g.hidden_text && g.len > text.get(g.byte..).and_then(|t| t.chars().next()).map_or(0, char::len_utf8) {
+            // A shaper may fold a zero-width joiner into the glyph before it and add a zero-width
+            // placeholder glyph; mark any characters of the cluster after its first.
+            if let Some(cluster) = text.get(g.byte..g.byte + g.len) {
+                let after = cluster_following_x(g);
+                for (off, c) in cluster.char_indices().skip(1) {
+                    if let Some(kind) = mark_for(c) {
+                        emit(g.byte + off, after, kind);
+                    }
+                }
+            }
+        }
     }
     if l.last_in_para {
         // The spaces trimmed off the line's end sit past `end_x`; the paragraph mark follows them.
@@ -366,6 +392,38 @@ mod tests {
         assert!(all.iter().all(|m| m.kind != MarkKind::Hidden), "{all:?}");
     }
 
+    #[test]
+    fn a_cluster_following_mark_sits_after_its_text_direction() {
+        let db = designcraft_fonts::FontDb::with_font_dirs(Vec::new());
+        let face = designcraft_fonts::FaceRef::of(&db.face(designcraft_fonts::DEFAULT_FAMILY, "Regular"));
+        let glyph = |rtl: bool| crate::PlacedGlyph {
+            rendered_char: 'a',
+            face,
+            gid: face.glyph_for('a'),
+            x: 10.0,
+            y: 0.0,
+            adv: 5.0,
+            sx: 1.0,
+            sy: 1.0,
+            style: 0,
+            byte: 0,
+            len: 1,
+            generated_text: None,
+            visible: true,
+            upright: false,
+            tcy: None,
+            rtl,
+            dx: 0.0,
+            list_label: false,
+            hidden_text: false,
+        };
+        let ltr = glyph(false);
+        let rtl = glyph(true);
+        assert_eq!(cluster_following_x(&ltr), ltr.x + ltr.adv, "left-to-right cluster followers sit after the glyph's advance");
+        assert_eq!(cluster_following_x(&rtl), rtl.x, "right-to-left cluster followers sit at the glyph's left edge");
+        assert_ne!(cluster_following_x(&ltr), cluster_following_x(&rtl), "the two directions place the mark on opposite edges");
+    }
+
     /// Every special character shows something (designcraft#3591: U+202F showed nothing).
     #[test]
     fn every_special_character_shows_a_mark() {
@@ -388,6 +446,7 @@ mod tests {
             '\u{200B}',
             '\u{AD}',
             '\u{200C}',
+            '\u{200D}',
             '\u{200E}',
             '\u{200F}',
             '\t',
@@ -409,6 +468,10 @@ mod tests {
             let text = format!("ab{c}cd");
             let all = marks(&text);
             assert!(all.iter().any(|m| m.byte == 2), "U+{:04X} shows no mark: {all:?}", c as u32);
+            if c == '\u{200D}' {
+                let mark = all.iter().find(|m| m.byte == 2).expect("the zero-width joiner mark");
+                assert_eq!(mark.kind, MarkKind::Joiner, "U+200D shows the joiner mark: {all:?}");
+            }
         }
         for c in [story::COLUMN_BREAK, story::FRAME_BREAK, story::PAGE_BREAK, story::ODD_PAGE_BREAK, story::EVEN_PAGE_BREAK] {
             let all = marks(&format!("ab{c}\ncd"));

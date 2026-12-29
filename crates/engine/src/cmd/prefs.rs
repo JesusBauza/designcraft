@@ -137,7 +137,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     o.insert("composeUsing".into(), serde_json::to_value(settings.compose_using).unwrap_or_default());
                 }
                 let new = merge("document.preferences", cur, p, Some(DOC_KEYS))?;
-                let settings = serde_json::from_value(new.clone()).map_err(|e| bad("document.preferences", e.to_string()))?;
+                let mut settings: DocSettings = serde_json::from_value(new.clone()).map_err(|e| bad("document.preferences", e.to_string()))?;
+                settings.reflow_added_pages = s.doc()?.doc.settings.reflow_added_pages.clone();
                 if p.as_object().is_some_and(|o| !o.is_empty()) {
                     s.edit(|d, _| {
                         d.settings = settings;

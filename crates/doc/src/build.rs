@@ -844,6 +844,7 @@ impl Document {
         if doomed.len() >= self.page_count() {
             return Err(DocError::Invalid("a document needs at least one page".into()));
         }
+        let doomed_ids: Vec<PageId> = doomed.iter().map(|&(si, pi)| self.spreads[si].pages[pi].id).collect();
         let mut remove_items: Vec<ItemId> = Vec::new();
         for &(si, pi) in &doomed {
             let sp = &self.spreads[si];
@@ -870,6 +871,7 @@ impl Document {
             sp.relayout();
         }
         self.spreads.retain(|s| !s.pages.is_empty());
+        self.settings.reflow_added_pages.retain(|(id, _)| !doomed_ids.contains(id));
         // Sections follow their pages: a section whose first page is deleted starts at the next
         // page left, unless another section already starts there (or no page is left).
         let mut gone: Vec<usize> = pages.to_vec();

@@ -160,7 +160,12 @@ impl DesignApp {
                 q.pending = None;
                 q.saving = Some(uid);
             }
-            let saved = self.run("file.activate", json!({"index": i})).and_then(|_| menus::save_then(self, move |app| app.quit_document_saved(uid)));
+            let activated = if self.detached == Some(uid) {
+                self.run("window.attachDocument", json!({})).and_then(|_| self.run("file.activate", json!({"index": i})))
+            } else {
+                self.run("file.activate", json!({"index": i}))
+            };
+            let saved = activated.and_then(|_| menus::save_then(self, move |app| app.quit_document_saved(uid)));
             if let Err(e) = saved {
                 self.cancel_quit();
                 return Err(e);

@@ -202,6 +202,131 @@ fn deleting_primary_text_still_prunes_empty_pages() {
 }
 
 #[test]
+fn new_document_primary_pages_survive_unrelated_edits() {
+    for facing in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 8, "facingPages": facing, "primaryTextFrame": true})).unwrap();
+        let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+        assert_eq!(s.doc().unwrap().doc.page_count(), 8, "facing {facing}");
+        assert_eq!(s.doc().unwrap().doc.story(sid).unwrap().frames.len(), 8, "facing {facing}");
+        s.execute("frame.create", &json!({"rect": [40, 40, 380, 120], "content": "text"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.page_count(), 8, "frame.create pruned setup pages, facing {facing}");
+        assert_eq!(s.doc().unwrap().doc.story(sid).unwrap().frames.len(), 8);
+        s.execute("layout.parents.new", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.page_count(), 8, "layout.parents.new pruned setup pages, facing {facing}");
+        s.execute("layout.pages.applyParent", &json!({"pages": [0], "parent": "A"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.page_count(), 8, "layout.pages.applyParent pruned setup pages, facing {facing}");
+        s.doc().unwrap().doc.check().unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 8, "primaryTextFrame": true})).unwrap();
+    let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+    s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+    s.execute("text.insert", &json!({"text": "A short paragraph."})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), 8, "a short edit pruned setup pages");
+    assert_eq!(s.doc().unwrap().doc.story(sid).unwrap().frames.len(), 8);
+    s.doc().unwrap().doc.check().unwrap();
+}
+
+#[test]
+fn preferences_change_keeps_autoflow_added_pages_prunable() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1, "primaryTextFrame": true})).unwrap();
+    let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+    s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+    s.execute("text.insert", &json!({"text": "Words keep coming and the page fills up quickly with them. ".repeat(250)})).unwrap();
+    assert!(s.doc().unwrap().doc.page_count() > 1);
+    s.execute("document.preferences", &json!({"horizontalUnits": "millimeters"})).unwrap();
+    let end = s.doc().unwrap().doc.story(sid).unwrap().len();
+    s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": end})).unwrap();
+    s.execute("text.delete", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), 1, "a preferences change must not make autoflow pages unprunable");
+    s.doc().unwrap().doc.check().unwrap();
+}
+
+#[test]
+fn save_and_reopen_keeps_reflow_pages_prunable_and_setup_pages_protected() {
+    let dir = std::env::temp_dir().join(format!("dc-primary-reflow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("autoflow.designcraft");
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 1, "primaryTextFrame": true})).unwrap();
+        let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+        s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+        s.execute("text.insert", &json!({"text": "Words keep coming and the page fills up quickly with them. ".repeat(250)})).unwrap();
+        assert!(s.doc().unwrap().doc.page_count() > 1);
+        s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+    let end = s.doc().unwrap().doc.story(sid).unwrap().len();
+    s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": end})).unwrap();
+    s.execute("text.delete", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), 1, "autoflow-added pages must stay prunable after reopen");
+    s.doc().unwrap().doc.check().unwrap();
+
+    let path = dir.join("setup.designcraft");
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 8, "primaryTextFrame": true})).unwrap();
+        s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let sid = s.doc().unwrap().doc.settings.primary_story.unwrap();
+    s.execute("frame.create", &json!({"rect": [40, 40, 380, 120], "content": "text"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), 8, "setup pages must stay protected after reopen");
+    assert_eq!(s.doc().unwrap().doc.story(sid).unwrap().frames.len(), 8);
+    s.doc().unwrap().doc.check().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manual_thread_onto_an_autoflow_page_is_not_pruned_for_another_story() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 1, "facingPages": false, "primaryTextFrame": true})).unwrap();
+    let s1 = s.doc().unwrap().doc.settings.primary_story.unwrap();
+    s.execute("text.select", &json!({"story": s1.0, "anchor": 0, "focus": 0})).unwrap();
+    s.execute("text.insert", &json!({"text": "Words keep coming and the page fills up quickly with them. ".repeat(250)})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let n = d.page_count();
+    assert!(n >= 3, "autoflow added pages: {n}");
+    assert_eq!(d.story(s1).unwrap().frames.len(), n);
+    let s1_last = *d.story(s1).unwrap().frames.last().unwrap();
+    let last = n - 1;
+    assert_eq!(d.page_of_item(s1_last), Some(last));
+    let (spread1, _) = d.page_loc(1).unwrap();
+    let (spread_last, _) = d.page_loc(last).unwrap();
+
+    let f2 =
+        ItemId(s.execute("frame.create", &json!({"spread": spread1, "rect": [10, 10, 60, 50], "content": "text"})).unwrap()["id"].as_u64().unwrap());
+    let f3 = ItemId(
+        s.execute("frame.create", &json!({"spread": spread_last, "rect": [10, 10, 60, 50], "content": "text"})).unwrap()["id"].as_u64().unwrap(),
+    );
+    s.execute("text.thread", &json!({"from": f2.0, "to": f3.0})).unwrap();
+    let s2 = s.doc().unwrap().doc.item(f2).unwrap().text_frame().unwrap().story;
+    s.execute("text.select", &json!({"story": s2.0, "anchor": 0, "focus": 0})).unwrap();
+    s.execute("text.insert", &json!({"text": "Manual"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.story(s2).unwrap().frames, vec![f2, f3]);
+    assert_eq!(s.doc().unwrap().doc.page_of_item(f3), Some(last));
+
+    s.execute("edit.clear", &json!({"ids": [s1_last.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), n);
+    s.execute("selection.set", &json!({"ids": [f2.0]})).unwrap();
+    s.execute("object.primaryTextFrame", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.settings.primary_story, Some(s2));
+    assert_eq!(d.page_count(), n, "a page autoflow added for another story is not S2's removable capacity");
+    assert!(d.item(f3).is_some());
+    assert_eq!(d.story(s2).unwrap().frames, vec![f2, f3]);
+    s.execute("frame.create", &json!({"rect": [0, 0, 20, 20], "content": "unassigned"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.page_count(), n);
+    s.doc().unwrap().doc.check().unwrap();
+}
+
+#[test]
 fn unchanged_wrapping_flex_does_not_resume_deliberately_removed_primary_pages() {
     use designcraft_doc::{Content, WrapMode, flex::FlexSize};
 

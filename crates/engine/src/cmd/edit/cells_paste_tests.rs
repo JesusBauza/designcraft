@@ -302,6 +302,32 @@ fn oversized_or_malformed_pastes_are_refused_without_building_the_grid() {
     s.doc().unwrap().doc.check().unwrap();
 }
 
+/// RTF beside the text is ignored in a table cell and with cells selected: the plain text
+/// pastes as it does there.
+#[test]
+fn rtf_is_ignored_in_a_cell_and_with_cells_selected() {
+    let rtf = r"{\rtf1\ansi\fs32 {\b Bold} {\i Italic}}";
+    let (mut s, sid, tid) = table(2, 2);
+    select(&mut s, 0, 0);
+    s.active_mut().unwrap().selection.cells = None;
+    s.execute("edit.paste", &json!({"text": "Bold Italic", "rtf": rtf})).unwrap();
+    let cell = tbl(&s, sid, tid).cell(0, 0).unwrap().text.clone();
+    let at = cell.text.find("Bold").unwrap();
+    assert_eq!(cell.char_format_at(at).over.font_style, None, "a cell ignores RTF");
+    assert!(s.doc().unwrap().doc.check().is_ok());
+
+    let (mut s, sid, tid) = table(2, 2);
+    select(&mut s, 0, 0);
+    s.execute("edit.paste", &json!({"text": "a\tb\r\nc\td", "rtf": rtf})).unwrap();
+    let t = tbl(&s, sid, tid);
+    assert_eq!(texts(&t)[0][..2], ["a", "b"]);
+    assert_eq!(texts(&t)[1][..2], ["c", "d"]);
+    for (r, c) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        assert_eq!(t.cell(r, c).unwrap().text.char_format_at(0).over.font_style, None, "{r},{c}");
+    }
+    assert!(s.doc().unwrap().doc.check().is_ok());
+}
+
 #[test]
 fn text_only_paste_ignores_the_html_flavour() {
     let html = "<table><tr><td><b>Item</b></td><td>Price</td></tr><tr><td>Tea</td><td>4.50</td></tr></table>";

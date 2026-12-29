@@ -250,8 +250,15 @@ fn glyph_group(ui: &mut Ui, d: &mut Dialog, key: &str, choices: &FontChoices, db
                 Popover::new(choose.clone(), Bind::bound(&mut open)).opened_by(&opener.response).show(ui, |ui, _| {
                     Stack::new().id_salt(("find_glyph_chooser_grid", key.to_owned())).show(ui, |ui, _| {
                         let face_query = crate::panels::glyphs::FaceQuery::new(&family, &style, "");
-                        let grid = crate::panels::glyphs::framework_grid(ui, lang, db, scope, face_query, CHOOSER_HEIGHT, false);
-                        picked = grid.picked;
+                        let grid = crate::panels::glyphs::framework_grid(
+                            ui,
+                            lang,
+                            db,
+                            scope,
+                            face_query,
+                            crate::panels::glyphs::GridOptions { max_height: CHOOSER_HEIGHT, context_menu: false, pick_on_click: true },
+                        );
+                        picked = grid.picked.map(|pick| pick.ch);
                     });
                 });
                 if picked.is_some() {
@@ -292,5 +299,46 @@ fn glyph_group(ui: &mut Ui, d: &mut Dialog, key: &str, choices: &FontChoices, db
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialogs::table_layout_kit as kit;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// Find/Change's Choose Glyph chooser picks a cell on a single click, as the shared glyph grid did before.
+    #[test]
+    fn find_glyph_chooser_picks_on_a_single_click() {
+        let mut app = kit::app(1, false);
+        let family = designcraft_fonts::DEFAULT_FAMILY;
+        let group = json!({"family": family, "style": "Regular", "char": "", "gid": null, "by": "unicode"});
+        app.ui.dialog = Some(crate::dialogs::Dialog::new(
+            "findChange",
+            json!({"mode": "glyph", "scope": "document", "glyph": group.clone(), "changeGlyph": group}),
+        ));
+        let mut h = kit::harness(app);
+        kit::click(&mut h, &[Role::Button], "Choose Glyph", 0);
+        kit::steps(&mut h, 3);
+        let node = h.query_all_by(|n| n.role() == Role::GridCell).next().expect("the chooser shows glyph cells");
+        let label = node.accesskit_node().label().expect("a chooser cell is named");
+        let expected = label
+            .rsplit("U+")
+            .next()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32)
+            .expect("a chooser cell names its code point");
+        let expected = expected.to_string();
+        let at = node.rect().center();
+        kit::click_at(&mut h, at);
+        kit::steps(&mut h, 2);
+        let d = kit::draft(&h);
+        assert_eq!(
+            d.fields.get("glyph").and_then(|g| g.get("char")).and_then(Value::as_str),
+            Some(expected.as_str()),
+            "a single click on a chooser cell picks its glyph"
+        );
     }
 }

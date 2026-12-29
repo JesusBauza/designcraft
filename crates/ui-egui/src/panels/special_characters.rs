@@ -106,6 +106,8 @@ fn entries() -> Vec<Entry> {
     vec![
         entry(S, '\u{2022}', "Bullet Character", Glyph),
         entry(S, '\u{a9}', "Copyright Symbol", Glyph),
+        entry(S, '\u{2020}', "Dagger", Glyph),
+        entry(S, '\u{2021}', "Double Dagger", Glyph),
         entry(S, '\u{2026}', "Ellipsis", Glyph),
         entry(S, '\u{b6}', "Paragraph Symbol", Glyph),
         entry(S, '\u{ae}', "Registered Trademark Symbol", Glyph),
@@ -131,6 +133,7 @@ fn entries() -> Vec<Entry> {
         entry(S, '\u{200E}', "Left-to-Right Mark", Mark(LeftToRightMark)),
         entry(S, '\u{200F}', "Right-to-Left Mark", Mark(RightToLeftMark)),
         entry(S, '\u{200C}', "Zero Width Non-Joiner", Mark(NonJoiner)),
+        entry(S, '\u{200d}', "Zero Width Joiner", Mark(Joiner)),
         marker(designcraft_doc::OBJECT_MARK, "Anchored Object Marker", Anchored),
         marker(designcraft_doc::INDEX_MARK, "Index Marker", Index),
         marker(designcraft_doc::ANCHOR_MARK, "Destination Marker", Destination),

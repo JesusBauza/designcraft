@@ -2569,6 +2569,51 @@ fn native_copy_and_paste_use_the_system_clipboard_for_canvas_text() {
 }
 
 #[test]
+fn native_paste_inserts_text_copied_in_another_mac_app_at_a_caret() {
+    // Text copied in another app, pasted from the Mac menu bar at a caret in a DesignCraft canvas
+    // text frame, even while the session still holds an object copy from here (#1517).
+    let ctx = crate::test_window::context();
+    let (clip, services) = crate::test_clipboard::fake_clipboard(Some("From TextEdit"), None);
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), services);
+    app.native_menu = true;
+    app.session.execute("file.new", &json!({})).unwrap();
+    native_frame(&mut app, &ctx, vec![], None);
+    native_frame(&mut app, &ctx, vec![], None);
+    let graphic = app.session.execute("frame.create", &json!({"rect": [36, 36, 200, 200]})).unwrap()["id"].clone();
+    app.session.execute("selection.set", &json!({"ids": [graphic]})).unwrap();
+    native_frame(&mut app, &ctx, vec![], Some("edit.copy"));
+    app.finish_copy();
+    crate::test_clipboard::copy_elsewhere(&clip, Some("From TextEdit"), None);
+
+    let frame = app.session.execute("frame.create", &json!({"rect": [300, 36, 500, 200], "content": "text", "text": "Hello"})).unwrap();
+    let story = designcraft_doc::StoryId(frame["story"].as_u64().unwrap());
+    app.select_tool("type");
+    app.run("text.select", json!({"story": story.0, "anchor": 5, "focus": 5})).unwrap();
+    for _ in 0..3 {
+        native_frame(&mut app, &ctx, vec![], None);
+    }
+    assert!(app.session.wants_text());
+
+    let out = native_frame(&mut app, &ctx, vec![], Some("edit.paste"));
+    assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::RequestPaste));
+    let pasted = clip.borrow().text.clone().expect("the other app's text on the clipboard");
+    assert_eq!(pasted, "From TextEdit");
+    native_frame(&mut app, &ctx, vec![egui::Event::Paste(pasted)], None);
+    {
+        let st = app.session.active().unwrap();
+        let story = st.doc.story(story).unwrap();
+        assert_eq!(story.text, "HelloFrom TextEdit");
+        assert!(story.objects.is_empty(), "no stale object copy anchored: {:?}", story.text);
+    }
+
+    // Without an egui paste event the command reads the system clipboard's text itself.
+    app.run("text.select", json!({"story": story.0, "anchor": 0, "focus": 5})).unwrap();
+    native_frame(&mut app, &ctx, vec![], None);
+    native_frame(&mut app, &ctx, vec![], Some("edit.pasteWithoutFormatting"));
+    assert_eq!(app.session.active().unwrap().doc.story(story).unwrap().text, "From TextEditFrom TextEdit");
+}
+
+#[test]
 fn native_undo_and_redo_act_on_the_focused_field() {
     let ctx = crate::test_window::context();
     let mut app = app_with_focused_field(&ctx, "");
@@ -3308,6 +3353,347 @@ fn insert_white_space_shows_the_em_and_en_space_shortcuts() {
     }
 }
 
+fn type_submenu<'a>(items: &'a [Item], name: &str) -> &'a [Item] {
+    items
+        .iter()
+        .find_map(|i| match i {
+            Item::Sub(n, c) if n == name => Some(c.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no submenu {name}"))
+}
+
+fn command_labels(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Cmd { label, .. } => Some(label.clone()),
+            Item::Sub(..) | Item::Sep => None,
+        })
+        .collect()
+}
+
+fn insert_type_menu_item(app: &mut crate::DesignApp, items: &[Item], label: &str, ch: char) -> Value {
+    let frame = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap();
+    let story = frame["story"].clone();
+    app.run("text.select", json!({"story": story, "anchor": 1, "focus": 1})).unwrap();
+    let (id, params) = items
+        .iter()
+        .find_map(|i| match i {
+            Item::Cmd { label: l, id, params, .. } if l == label => Some((id.clone(), params.clone())),
+            Item::Cmd { .. } | Item::Sub(..) | Item::Sep => None,
+        })
+        .unwrap_or_else(|| panic!("no menu item {label}"));
+    activate(app, &id, &params);
+    // A column, frame or page break ends its paragraph and is followed by the `\n` separator.
+    let expected = if designcraft_doc::is_break_char(ch) { format!("a{ch}\nb") } else { format!("a{ch}b") };
+    assert_eq!(story_text(app, &story), expected, "{label}");
+    story
+}
+
+#[test]
+fn type_menu_lists_every_special_character_white_space_and_break() {
+    let ty = menu_tree().into_iter().find(|(m, _)| *m == "Type").unwrap().1;
+    let special = type_submenu(&ty, "Insert Special Character");
+    let submenus: [(&str, &[&str]); 5] = [
+        (
+            "Symbols",
+            &[
+                "Bullet Character",
+                "Copyright Symbol",
+                "Dagger",
+                "Double Dagger",
+                "Ellipsis",
+                "Paragraph Symbol",
+                "Registered Trademark Symbol",
+                "Section Symbol",
+                "Trademark Symbol",
+            ],
+        ),
+        ("Markers", &["Current Page Number", "Next Page Number", "Previous Page Number", "Section Marker"]),
+        ("Hyphens and Dashes", &["Em Dash", "En Dash", "Discretionary Hyphen", "Nonbreaking Hyphen"]),
+        (
+            "Quotation Marks",
+            &[
+                "Double Left Quotation Marks",
+                "Double Right Quotation Marks",
+                "Single Left Quotation Mark",
+                "Single Right Quotation Mark",
+                "Straight Double Quotation Marks",
+                "Straight Single Quotation Mark (Apostrophe)",
+            ],
+        ),
+        (
+            "Other",
+            &["Tab", "Right Indent Tab", "Indent to Here", "Left-to-Right Mark", "Right-to-Left Mark", "Zero Width Non-Joiner", "Zero Width Joiner"],
+        ),
+    ];
+    for (name, expected) in submenus {
+        assert_eq!(command_labels(type_submenu(special, name)), expected, "{name}");
+    }
+    assert_eq!(
+        command_labels(type_submenu(&ty, "Insert White Space")),
+        [
+            "Em Space",
+            "En Space",
+            "Nonbreaking Space",
+            "Hair Space",
+            "Sixth Space",
+            "Thin Space",
+            "Quarter Space",
+            "Third Space",
+            "Punctuation Space",
+            "Figure Space",
+            "Flush Space",
+            "Ideographic Space",
+        ]
+    );
+    assert_eq!(
+        command_labels(type_submenu(&ty, "Insert Break Character")),
+        ["Column Break", "Frame Break", "Page Break", "Odd Page Break", "Even Page Break", "Paragraph Return", "Forced Line Break",]
+    );
+}
+
+#[test]
+fn type_menu_character_items_insert_their_characters_and_marks() {
+    use designcraft_compose::hidden::{BreakKind, FixedSpace, MarkKind, mark_for};
+
+    let ty = menu_tree().into_iter().find(|(m, _)| *m == "Type").unwrap().1;
+    let special = type_submenu(&ty, "Insert Special Character");
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+
+    let symbols: [(&str, char); 9] = [
+        ("Bullet Character", '\u{2022}'),
+        ("Copyright Symbol", '\u{a9}'),
+        ("Dagger", '\u{2020}'),
+        ("Double Dagger", '\u{2021}'),
+        ("Ellipsis", '\u{2026}'),
+        ("Paragraph Symbol", '\u{b6}'),
+        ("Registered Trademark Symbol", '\u{ae}'),
+        ("Section Symbol", '\u{a7}'),
+        ("Trademark Symbol", '\u{2122}'),
+    ];
+    for (label, ch) in symbols {
+        insert_type_menu_item(&mut app, type_submenu(special, "Symbols"), label, ch);
+    }
+    let markers: [(&str, char); 4] =
+        [("Current Page Number", '\u{e000}'), ("Next Page Number", '\u{e007}'), ("Previous Page Number", '\u{e008}'), ("Section Marker", '\u{e001}')];
+    for (label, ch) in markers {
+        insert_type_menu_item(&mut app, type_submenu(special, "Markers"), label, ch);
+    }
+    let dashes: [(&str, char); 4] =
+        [("Em Dash", '\u{2014}'), ("En Dash", '\u{2013}'), ("Discretionary Hyphen", '\u{ad}'), ("Nonbreaking Hyphen", '\u{2011}')];
+    for (label, ch) in dashes {
+        insert_type_menu_item(&mut app, type_submenu(special, "Hyphens and Dashes"), label, ch);
+    }
+    let quotes: [(&str, char); 6] = [
+        ("Double Left Quotation Marks", '\u{201c}'),
+        ("Double Right Quotation Marks", '\u{201d}'),
+        ("Single Left Quotation Mark", '\u{2018}'),
+        ("Single Right Quotation Mark", '\u{2019}'),
+        ("Straight Double Quotation Marks", '"'),
+        ("Straight Single Quotation Mark (Apostrophe)", '\''),
+    ];
+    for (label, ch) in quotes {
+        insert_type_menu_item(&mut app, type_submenu(special, "Quotation Marks"), label, ch);
+    }
+    let others: [(&str, char); 7] = [
+        ("Tab", '\t'),
+        ("Right Indent Tab", '\u{e006}'),
+        ("Indent to Here", designcraft_doc::INDENT_HERE),
+        ("Left-to-Right Mark", '\u{200e}'),
+        ("Right-to-Left Mark", '\u{200f}'),
+        ("Zero Width Non-Joiner", '\u{200c}'),
+        ("Zero Width Joiner", '\u{200d}'),
+    ];
+    for (label, ch) in others {
+        insert_type_menu_item(&mut app, type_submenu(special, "Other"), label, ch);
+    }
+    assert_eq!(mark_for('\u{200d}'), Some(MarkKind::Joiner), "Zero Width Joiner");
+    let whites: [(&str, char, MarkKind); 12] = [
+        ("Em Space", '\u{2003}', MarkKind::FixedSpace(FixedSpace::Em)),
+        ("En Space", '\u{2002}', MarkKind::FixedSpace(FixedSpace::En)),
+        ("Nonbreaking Space", '\u{a0}', MarkKind::Caret { dot: false }),
+        ("Hair Space", '\u{200a}', MarkKind::FixedSpace(FixedSpace::Hair)),
+        ("Sixth Space", '\u{2006}', MarkKind::FixedSpace(FixedSpace::Sixth)),
+        ("Thin Space", '\u{2009}', MarkKind::FixedSpace(FixedSpace::Thin)),
+        ("Quarter Space", '\u{2005}', MarkKind::FixedSpace(FixedSpace::Quarter)),
+        ("Third Space", '\u{2004}', MarkKind::FixedSpace(FixedSpace::Third)),
+        ("Punctuation Space", '\u{2008}', MarkKind::FixedSpace(FixedSpace::Punctuation)),
+        ("Figure Space", '\u{2007}', MarkKind::FixedSpace(FixedSpace::Figure)),
+        ("Flush Space", '\u{2001}', MarkKind::FixedSpace(FixedSpace::Flush)),
+        ("Ideographic Space", '\u{3000}', MarkKind::FixedSpace(FixedSpace::Ideographic)),
+    ];
+    for (label, ch, mark) in whites {
+        insert_type_menu_item(&mut app, type_submenu(&ty, "Insert White Space"), label, ch);
+        assert_eq!(mark_for(ch), Some(mark), "{label}");
+    }
+    let breaks: [(&str, char, Option<MarkKind>); 7] = [
+        ("Column Break", '\u{e002}', Some(MarkKind::Break(BreakKind::Column))),
+        ("Frame Break", '\u{e003}', Some(MarkKind::Break(BreakKind::Frame))),
+        ("Page Break", '\u{e004}', Some(MarkKind::Break(BreakKind::Page))),
+        ("Odd Page Break", '\u{e011}', Some(MarkKind::Break(BreakKind::OddPage))),
+        ("Even Page Break", '\u{e012}', Some(MarkKind::Break(BreakKind::EvenPage))),
+        // The paragraph separator's pilcrow is added at the paragraph end by `line_marks`.
+        ("Paragraph Return", '\n', None),
+        ("Forced Line Break", '\u{2028}', Some(MarkKind::ForcedBreak)),
+    ];
+    for (label, ch, mark) in breaks {
+        let story = insert_type_menu_item(&mut app, type_submenu(&ty, "Insert Break Character"), label, ch);
+        if let Some(mark) = mark {
+            assert_eq!(mark_for(ch), Some(mark), "{label}");
+        } else {
+            let doc = &app.session.doc().unwrap().doc;
+            let sid = designcraft_doc::StoryId(story.as_u64().unwrap());
+            let cs = designcraft_compose::compose_story(doc, sid, &Default::default());
+            let text = story_text(&app, &story);
+            let marks = designcraft_compose::hidden::frame_marks(&text, &cs.frames[0]);
+            assert!(marks.iter().any(|m| m.kind == MarkKind::Pilcrow), "{label}: {marks:?}");
+        }
+    }
+}
+
+#[test]
+fn new_insert_commands_have_their_shortcuts_and_avoid_system_chords() {
+    use egui::{Key, Modifiers};
+
+    let ty = menu_tree().into_iter().find(|(m, _)| *m == "Type").unwrap().1;
+    let special = type_submenu(&ty, "Insert Special Character");
+    let white = type_submenu(&ty, "Insert White Space");
+    let dashes = type_submenu(special, "Hyphens and Dashes");
+    let ctx = egui::Context::default();
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    native_frame(&mut app, &ctx, vec![], None);
+
+    let commands: [(&str, &str, &[Item], Key, Modifiers, char); 5] = [
+        ("app.insertNonbreakingSpace", "Cmd+Alt+X", white, Key::X, Modifiers::COMMAND | Modifiers::ALT, '\u{a0}'),
+        ("app.insertDiscretionaryHyphen", "Cmd+Shift+-", dashes, Key::Minus, Modifiers::COMMAND | Modifiers::SHIFT, '\u{ad}'),
+        ("app.insertNonbreakingHyphen", "Cmd+Alt+-", dashes, Key::Minus, Modifiers::COMMAND | Modifiers::ALT, '\u{2011}'),
+        ("app.insertEmDash", "Alt+Shift+-", dashes, Key::Minus, Modifiers::ALT | Modifiers::SHIFT, '\u{2014}'),
+        ("app.insertEnDash", "Alt+-", dashes, Key::Minus, Modifiers::ALT, '\u{2013}'),
+    ];
+    let all = effective_shortcuts(&app);
+    let reserved = craft_keymap::reserved::system(craft_keymap::Platform::Mac);
+    let standard = [
+        "Cmd+Q",
+        "Cmd+W",
+        "Cmd+S",
+        "Cmd+H",
+        "Cmd+M",
+        "Cmd+Z",
+        "Cmd+X",
+        "Cmd+C",
+        "Cmd+V",
+        "Cmd+A",
+        "Cmd+N",
+        "Cmd+O",
+        "Cmd+P",
+        "Cmd+F",
+        "Cmd+T",
+        "Cmd+Space",
+        "Cmd+Tab",
+        "Cmd+`",
+        "Cmd+Alt+Escape",
+    ];
+    let inserted = ["Cmd+Alt+X", "Cmd+Shift+-", "Cmd+Alt+-", "Alt+Shift+-", "Alt+-", "Cmd+Alt+Shift+N", "Cmd+Shift+M", "Cmd+Shift+N", "Cmd+\\"];
+    for sc in inserted {
+        let chord = craft_keymap::Chord::parse(sc).unwrap();
+        assert!(!reserved.contains(&chord), "{sc} is reserved by the system");
+        for std in standard {
+            assert_ne!(chord, craft_keymap::Chord::parse(std).unwrap(), "{sc} is a standard Mac shortcut");
+        }
+    }
+    for sc in ["Cmd+Alt+X", "Cmd+Shift+-", "Cmd+Alt+-"] {
+        assert!(crate::menus::native_key_equivalent(sc), "{sc} should be a native menu accelerator");
+    }
+    for sc in ["Alt+Shift+-", "Alt+-"] {
+        assert!(!crate::menus::native_key_equivalent(sc), "{sc} should stay in the app because Option types a character on macOS");
+    }
+    for (id, sc, items, key, modifiers, ch) in commands {
+        let owners: Vec<&str> = all.iter().filter(|(_, s)| s == sc).map(|(i, _)| i.as_str()).collect();
+        assert_eq!(owners, [id], "{sc}");
+        assert_eq!(shortcut_of(&app, id).as_deref(), Some(sc), "{id}");
+        let row = items.iter().find(|i| matches!(i, Item::Cmd { id: row_id, .. } if row_id == id)).unwrap_or_else(|| panic!("no menu row {id}"));
+        if let Item::Cmd { label, params, shortcut, .. } = row {
+            assert!(params.is_null(), "{id}");
+            assert_eq!(shortcut, &Some(sc), "{id}");
+            assert!(!label.is_empty(), "{id}");
+        }
+        let frame = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap();
+        let story = frame["story"].clone();
+        app.run("text.select", json!({"story": story, "anchor": 1, "focus": 1})).unwrap();
+        press(&mut app, &ctx, key, modifiers);
+        assert_eq!(story_text(&app, &story), format!("a{ch}b"), "{id} from {sc}");
+    }
+}
+
+#[test]
+fn nonbreaking_space_is_caret_only_and_dashes_insert_or_replace_selection() {
+    use egui::{Key, Modifiers};
+
+    let ctx = egui::Context::default();
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let frame = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap();
+    let (frame_id, story) = (frame["id"].clone(), frame["story"].clone());
+    native_frame(&mut app, &ctx, vec![], None);
+    app.run("selection.set", json!({"ids": [frame_id]})).unwrap();
+    assert!(app.session.doc().unwrap().selection.text.is_none());
+    assert!(!menu_enabled(&app, "app.insertNonbreakingSpace"));
+    press(&mut app, &ctx, Key::X, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(story_text(&app, &story), "ab", "a selected frame has no insertion point");
+    app.run("text.select", json!({"story": story, "anchor": 0, "focus": 2})).unwrap();
+    assert!(!menu_enabled(&app, "app.insertNonbreakingSpace"));
+    press(&mut app, &ctx, Key::X, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(story_text(&app, &story), "ab", "a selection is not replaced by a nonbreaking space");
+    app.run("text.select", json!({"story": story, "anchor": 1, "focus": 1})).unwrap();
+    assert!(menu_enabled(&app, "app.insertNonbreakingSpace"));
+    press(&mut app, &ctx, Key::X, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(story_text(&app, &story), "a\u{a0}b", "⌥⌘X types a nonbreaking space at the caret");
+
+    let en_frame = app.run("frame.create", json!({"rect": [36, 260, 300, 200], "content": "text", "text": "cd"})).unwrap();
+    let en_story = en_frame["story"].clone();
+    app.run("text.select", json!({"story": en_story, "anchor": 1, "focus": 1})).unwrap();
+    assert!(menu_enabled(&app, "app.insertEnDash"));
+    press(&mut app, &ctx, Key::Minus, Modifiers::ALT);
+    assert_eq!(story_text(&app, &en_story), "c\u{2013}d", "⌥- types an en dash at the caret");
+
+    let em_frame = app.run("frame.create", json!({"rect": [36, 484, 300, 200], "content": "text", "text": "ef"})).unwrap();
+    let em_story = em_frame["story"].clone();
+    app.run("text.select", json!({"story": em_story, "anchor": 0, "focus": 2})).unwrap();
+    assert!(menu_enabled(&app, "app.insertEmDash"));
+    press(&mut app, &ctx, Key::Minus, Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(story_text(&app, &em_story), "\u{2014}", "⌥⇧- replaces the selected text with an em dash");
+}
+
+#[test]
+fn dash_and_hyphen_commands_without_an_insertion_point_report_and_insert_nothing() {
+    let ids = ["app.insertDiscretionaryHyphen", "app.insertNonbreakingHyphen", "app.insertEmDash", "app.insertEnDash"];
+    // No document open.
+    let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+    for id in ids {
+        assert!(!menu_enabled(&app, id), "{id}");
+        let err = run_ui(&mut app, id, &json!({})).unwrap().unwrap_err();
+        assert!(err.contains("insertion point") || err.contains("select text"), "{id}: {err}");
+        activate(&mut app, id, &Value::Null);
+    }
+    // A document with a selected text frame but no insertion point in its story.
+    app.run("file.new", json!({})).unwrap();
+    let frame = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap();
+    let (frame_id, story) = (frame["id"].clone(), frame["story"].clone());
+    app.run("selection.set", json!({"ids": [frame_id]})).unwrap();
+    assert!(app.session.doc().unwrap().selection.text.is_none());
+    for id in ids {
+        assert!(!menu_enabled(&app, id), "{id}");
+        let err = run_ui(&mut app, id, &json!({})).unwrap().unwrap_err();
+        assert!(err.contains("insertion point") && err.contains("select text"), "{id}: {err}");
+        activate(&mut app, id, &Value::Null);
+        assert_eq!(story_text(&app, &story), "ab", "{id}");
+    }
+}
+
 #[test]
 fn indent_to_here_types_from_its_shortcut_and_from_a_key_of_the_users_own() {
     use egui::{Key, Modifiers};
@@ -3347,7 +3733,16 @@ fn native_insert_shortcuts_leave_the_document_alone_while_a_field_has_focus() {
         native_frame(&mut app, &ctx, vec![], None);
     }
     assert!(ctx.text_edit_focused());
-    for id in ["app.insertEmSpace", "app.insertEnSpace", "app.insertCurrentPageNumber"] {
+    for id in [
+        "app.insertEmSpace",
+        "app.insertEnSpace",
+        "app.insertCurrentPageNumber",
+        "app.insertNonbreakingSpace",
+        "app.insertDiscretionaryHyphen",
+        "app.insertNonbreakingHyphen",
+        "app.insertEmDash",
+        "app.insertEnDash",
+    ] {
         native_frame(&mut app, &ctx, vec![], Some(id));
         native_frame(&mut app, &ctx, vec![], None);
         assert_eq!(story_text(&app, &story), "ab", "{id}");
@@ -3360,19 +3755,28 @@ fn native_insert_shortcuts_leave_the_document_alone_while_a_dialog_or_quick_appl
     // The same cases stop the window's shortcuts. In the first frame nothing has keyboard focus
     // yet, so only the open dialog or Quick Apply keeps the character out of the story.
     for open in ["", "dialog", "palette"] {
-        let ctx = crate::test_window::context();
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.session.execute("file.new", &json!({})).unwrap();
-        let story = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap()["story"].clone();
-        app.run("text.select", json!({"story": story, "anchor": 1, "focus": 1})).unwrap();
-        match open {
-            "dialog" => app.ui.dialog = Some(crate::dialogs::Dialog::new("paragraphRules", json!({}))),
-            "palette" => app.ui.palette = Some(String::new()),
-            _ => {}
+        for (id, ch) in [
+            ("app.insertEmSpace", '\u{2003}'),
+            ("app.insertNonbreakingSpace", '\u{a0}'),
+            ("app.insertDiscretionaryHyphen", '\u{ad}'),
+            ("app.insertNonbreakingHyphen", '\u{2011}'),
+            ("app.insertEmDash", '\u{2014}'),
+            ("app.insertEnDash", '\u{2013}'),
+        ] {
+            let ctx = crate::test_window::context();
+            let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+            app.session.execute("file.new", &json!({})).unwrap();
+            let story = app.run("frame.create", json!({"rect": [36, 36, 300, 200], "content": "text", "text": "ab"})).unwrap()["story"].clone();
+            app.run("text.select", json!({"story": story, "anchor": 1, "focus": 1})).unwrap();
+            match open {
+                "dialog" => app.ui.dialog = Some(crate::dialogs::Dialog::new("paragraphRules", json!({}))),
+                "palette" => app.ui.palette = Some(String::new()),
+                _ => {}
+            }
+            native_frame(&mut app, &ctx, vec![], Some(id));
+            let want = if open.is_empty() { format!("a{ch}b") } else { "ab".to_string() };
+            assert_eq!(story_text(&app, &story), want, "{open:?} {id}");
         }
-        native_frame(&mut app, &ctx, vec![], Some("app.insertEmSpace"));
-        let want = if open.is_empty() { "a\u{2003}b" } else { "ab" };
-        assert_eq!(story_text(&app, &story), want, "{open:?}");
     }
 }
 

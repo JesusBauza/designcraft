@@ -84,9 +84,11 @@ impl DesignApp {
             object.remove("text");
         }
         if id == "edit.pasteInPlace" && !clipboard_event && params.get("text").is_some() {
+            let has_rtf = params.get("rtf").and_then(Value::as_str).is_some_and(|value| !value.is_empty());
             if self.session.active().is_some_and(|doc| doc.selection.text.is_some())
                 && params.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())
                 && params.get("plainText").is_none_or(|flag| flag.as_bool() == Some(false))
+                && !has_rtf
                 && !self.explicit_paste_has_rich_copy(system_clipboard)
             {
                 params["plainText"] = Value::Bool(true);

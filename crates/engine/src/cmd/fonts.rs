@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reload Fonts",
             ["Type"],
             None,
-            "{} — scans the font folders again and reads again the installed font files changed or removed since they were read, then recomposes the open documents → {cataloged, changed: [path]}",
+            "{} — scans the font folders again, drops installed faces whose file changed, was removed, is no longer listed or is hidden in the platform font list (a font manager's deactivated or Font Book-disabled font), reads again the installed font files changed or removed since they were read, then recomposes the open documents → {cataloged, changed: [path]}",
             always,
             reload
         ),
@@ -42,11 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// them again, then every open document is composed again with what is installed now.
 fn reload(s: &mut Session, _: &Value) -> Result<Value> {
     let reloaded = designcraft_fonts::FontDb::global().reload_fonts();
-    // A new cache: render jobs still holding the old one can't bring back the old fonts' layout.
-    s.cache = Arc::new(designcraft_compose::Cache::new());
-    for st in &mut s.docs {
-        st.bump_revision();
-    }
+    s.recompose_after_font_change();
     Ok(json!({"cataloged": reloaded.cataloged, "changed": reloaded.changed}))
 }
 
@@ -358,6 +354,25 @@ mod tests {
         let st = s.doc().unwrap();
         assert_ne!(st.revision, revision, "the canvas draws the document again");
         assert_eq!(st.history.undo.len(), undo, "reloading fonts isn't an edit");
+    }
+
+    #[test]
+    fn recompose_after_font_change_replaces_cache_and_bumps_every_open_document() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("frame.create", &json!({"rect": [72, 72, 400, 300], "content": "text", "text": "First document."})).unwrap();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("frame.create", &json!({"rect": [72, 72, 400, 300], "content": "text", "text": "Second document."})).unwrap();
+        let cache = Arc::clone(&s.cache);
+        let before: Vec<_> = s.documents().iter().map(|st| (st.revision, st.history.undo.len(), Arc::clone(&st.doc))).collect();
+        assert_eq!(before.len(), 2, "two documents are open");
+        s.recompose_after_font_change();
+        assert!(!Arc::ptr_eq(&cache, &s.cache), "the layout composed with the old fonts is let go");
+        for (st, (revision, undo, doc)) in s.documents().iter().zip(&before) {
+            assert_ne!(st.revision, *revision, "the canvas draws every open document again");
+            assert_eq!(st.history.undo.len(), *undo, "recomposing fonts isn't an edit");
+            assert!(Arc::ptr_eq(&st.doc, doc), "the document content is untouched");
+        }
     }
 
     #[test]

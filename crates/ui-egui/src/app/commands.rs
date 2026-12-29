@@ -81,12 +81,13 @@ impl DesignApp {
     /// [`Self::run`] once the clipboard's content is in `params` and the session's clipboards (`dropped`: what the
     /// pasted copy loses).
     fn run_with_input(&mut self, id: &str, mut params: Value, system_clipboard: bool, dropped: &[String]) -> Result<Value, String> {
-        // Copied objects paste on the spread in view.
+        // Copied objects paste on the page selected in the Pages panel, else the spread in view (#348).
         if matches!(id, "edit.paste" | "edit.pasteInPlace" | "edit.pasteSvg")
-            && let Some(spread) = canvas::current_spread(self)
+            && let Some(spread) = paste_spread(self)
             && let Some(p) = params.as_object_mut()
+            && p.get("spread").is_none_or(Value::is_null)
         {
-            p.entry("spread").or_insert(json!(spread));
+            p.insert("spread".into(), json!(spread));
         }
         Self::ask_paste_profiles(id, &mut params, !self.in_control);
         let r = self.session.execute(id, &params).map_err(|e| e.to_string());
@@ -178,6 +179,9 @@ impl DesignApp {
                 _ => {}
             }
         }
+        if r.is_ok() && id == "font.reload" {
+            self.refresh_font_caches_after_reload();
+        }
         if r.is_ok()
             && matches!(
                 id,
@@ -263,6 +267,16 @@ impl DesignApp {
             self.status(crate::i18n::tr(&self.ui.language, msg));
         }
     }
+}
+
+/// Where copied objects paste: the spread of the page selected in the Pages panel, else the spread in view.
+fn paste_spread(app: &DesignApp) -> Option<designcraft_doc::SpreadRef> {
+    if let Some(abs) = crate::panels::pages::paste_target_page(app)
+        && let Some((si, _)) = app.session.active().and_then(|st| st.doc.page_loc(abs))
+    {
+        return Some(designcraft_doc::SpreadRef::Doc(si));
+    }
+    canvas::current_spread(app)
 }
 
 /// What a Start Row change says in the status bar: only a change, which the result names in

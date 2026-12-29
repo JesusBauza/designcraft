@@ -1,5 +1,9 @@
-//! Glyphs panel: every character of a font in a grid; click to insert it at the text cursor, or load it in Find/Change
-//! from the cell's context menu. The grid also picks a list's bullet character and Find/Change's glyphs.
+//! Glyphs panel: every character of a font in a grid, filtered by category (Entire Font, Alternates, …). Click a cell
+//! to select it and show its name and code point; double-click it (or press Enter or Space on it) to insert it at the
+//! text cursor, or load it in Find/Change from the cell's context menu. The panel and Find/Change's glyph chooser use
+//! the framework grid.
+
+use std::collections::HashSet;
 
 use egui::{Sense, vec2};
 use serde_json::json;
@@ -11,16 +15,56 @@ const CELL: f32 = 30.0;
 /// Characters shown at most (the rest via the search field).
 const MAX: usize = 1200;
 
-#[derive(Clone, Default)]
+/// One cell of a glyph category: its character, the glyph id drawn, and the OpenType feature that substitutes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphCell {
+    pub(crate) ch: char,
+    pub(crate) gid: u32,
+    pub(crate) feature: Option<String>,
+}
+
+/// A category of the Glyphs panel's chooser: the whole font, or the characters that a feature substitutes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphCategory {
+    pub(crate) id: String,
+    /// English i18n key, translated where shown.
+    pub(crate) label: &'static str,
+    pub(crate) cells: Vec<GlyphCell>,
+}
+
+/// A glyph a grid reports as selected or picked: its base character and the feature that substitutes it, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphPick {
+    pub(crate) ch: char,
+    pub(crate) feature: Option<String>,
+}
+
+#[derive(Clone)]
 struct State {
     family: String,
     style: String,
     query: String,
-    recent: Vec<char>,
-    /// The character last clicked: the info line shows its name and code point.
-    selected: Option<char>,
+    /// The id of the category chooser's pick: "entire" shows the whole font.
+    filter: String,
+    recent: Vec<GlyphPick>,
+    /// The glyph last selected: the info line shows its name, code point and feature when it has one.
+    selected: Option<GlyphPick>,
     /// The character whose context menu is open.
     context: Option<char>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            family: String::new(),
+            style: String::new(),
+            query: String::new(),
+            filter: "entire".to_owned(),
+            recent: Vec::new(),
+            selected: None,
+            context: None,
+        }
+    }
 }
 
 /// Words of a character name that stay in capitals: acronyms.
@@ -56,6 +100,15 @@ fn glyph_label(language: &str, c: char) -> String {
     }
 }
 
+/// The info line of a selected glyph: its character label and, when a feature substitutes it, the feature tag.
+fn glyph_pick_label(language: &str, pick: &GlyphPick) -> String {
+    let base = glyph_label(language, pick.ch);
+    match &pick.feature {
+        Some(feature) => format!("{base} — {feature}"),
+        None => base,
+    }
+}
+
 // Only this panel's style, query and recent action faces. The exported grid and shared family
 // chooser remain unchanged and retain their own future SDK migration boundary.
 fn panel_style(ui: &mut egui::Ui, language: &str, family: &str, current: &mut String, styles: Vec<String>) {
@@ -67,6 +120,17 @@ fn panel_style(ui: &mut egui::Ui, language: &str, family: &str, current: &mut St
     let (rect, _) = ui.allocate_exact_size(vec2(80.0, 24.0), Sense::hover());
     let placeholder = current.clone();
     Select::new(label, Bind::bound(current), &entries).id_salt(("glyph_style", family)).placeholder(placeholder).tooltip(label).show_at(ui, rect);
+}
+
+fn panel_filter(ui: &mut egui::Ui, language: &str, current: &mut String, categories: &[GlyphCategory]) {
+    use craft_ui_widgets::contract::{Bind, Entry, Props as _, Show as _};
+    use craft_ui_widgets::pickers::Select;
+
+    let label = crate::i18n::tr(language, "Show");
+    let entries: Vec<_> = categories.iter().map(|category| Entry::new(category.id.clone(), crate::i18n::tr(language, category.label))).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(80.0), 24.0), Sense::hover());
+    let placeholder = current.clone();
+    Select::new(label, Bind::bound(current), &entries).id_salt("glyph_filter").placeholder(placeholder).tooltip(label).show_at(ui, rect);
 }
 
 fn panel_query(ui: &mut egui::Ui, language: &str, query: &mut String) {
@@ -86,22 +150,25 @@ fn panel_query(ui: &mut egui::Ui, language: &str, query: &mut String) {
         .show(ui);
 }
 
-fn recent_name(language: &str, c: char) -> String {
-    format!("{}: {c} (U+{:04X})", crate::i18n::tr(language, "Insert"), u32::from(c))
+fn recent_name(language: &str, pick: &GlyphPick) -> String {
+    let base = format!("{}: {} (U+{:04X})", crate::i18n::tr(language, "Insert"), pick.ch, u32::from(pick.ch));
+    match &pick.feature {
+        Some(feature) => format!("{base} — {feature}"),
+        None => base,
+    }
 }
 
-fn panel_recent(ui: &mut egui::Ui, language: &str, target: &Option<String>, c: char) -> bool {
+fn panel_recent(ui: &mut egui::Ui, language: &str, target: &Option<String>, pick: &GlyphPick) -> bool {
     use craft_theme::ControlSize;
     use craft_ui_widgets::buttons::Button;
     use craft_ui_widgets::contract::{Props as _, Show as _};
 
-    Button::new(recent_name(language, c))
-        .painted(c.to_string())
-        .tooltip(glyph_label(language, c))
-        .id_salt(("glyph_recent", target, c))
-        .size(ControlSize::Sm)
-        .show(ui)
-        .clicked()
+    let button =
+        Button::new(recent_name(language, pick)).painted(pick.ch.to_string()).tooltip(glyph_pick_label(language, pick)).size(ControlSize::Sm);
+    match &pick.feature {
+        Some(feature) => button.id_salt(("glyph_recent", target, pick.ch, feature.as_str())).show(ui).clicked(),
+        None => button.id_salt(("glyph_recent", target, pick.ch)).show(ui).clicked(),
+    }
 }
 
 pub fn show(app: &mut DesignApp, ui: &mut egui::Ui) {
@@ -123,10 +190,10 @@ fn show_contents(app: &mut DesignApp, ui: &mut egui::Ui) {
     let id = egui::Id::unique("glyphs_panel");
     let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     default_font(app, &mut st);
-    let face_before = (st.family.clone(), st.style.clone(), st.query.clone());
     let lang = app.ui.language.clone();
     let (db, scope) = (super::fonts(app), super::font_scope(app));
-    let mut insert: Option<char> = None;
+    let face_before = (st.family.clone(), st.style.clone(), st.query.clone(), st.filter.clone());
+    let mut insert: Option<GlyphPick> = None;
     let mut load: Option<char> = None;
     let mut count = 0;
     Stack::new().id_salt("glyphs").fill_width().show(ui, |ui, _| {
@@ -137,31 +204,43 @@ fn show_contents(app: &mut DesignApp, ui: &mut egui::Ui) {
             }
             panel_style(ui, &lang, &st.family, &mut st.style, db.styles(&st.family));
         });
+        let categories = glyph_categories(ui.ctx(), &db, scope, &st.family, &st.style);
+        if !categories.iter().any(|category| category.id == st.filter) {
+            st.filter = "entire".to_owned();
+        }
+        Row::new().id_salt("glyph_filter_row").show(ui, |ui, _| {
+            panel_filter(ui, &lang, &mut st.filter, &categories);
+        });
         panel_query(ui, &lang, &mut st.query);
-        // A menu asked for in another face or search names a cell this grid no longer shows.
-        if face_before != (st.family.clone(), st.style.clone(), st.query.clone()) {
+        // A menu asked for in another face, filter or search names a cell this grid no longer shows.
+        if face_before != (st.family.clone(), st.style.clone(), st.query.clone(), st.filter.clone()) {
             st.context = None;
         }
         let q = st.query.trim().to_string();
         if !st.recent.is_empty() {
             Row::new().id_salt("glyph_recent").wrap(true).show(ui, |ui, _| {
                 Text::new(crate::i18n::tr(&lang, "Recently Used").to_owned()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                for c in st.recent.clone() {
-                    if panel_recent(ui, &lang, &target, c) {
-                        insert = Some(c);
-                        st.selected = Some(c);
+                for pick in st.recent.clone() {
+                    if panel_recent(ui, &lang, &target, &pick) {
+                        insert = Some(pick.clone());
+                        st.selected = Some(pick);
                     }
                 }
             });
         }
-        let face = FaceQuery { family: &st.family, style: &st.style, query: &q };
-        let grid = framework_grid(ui, &lang, &db, scope, face, 320.0, true);
-        let (picked, shown) = (grid.picked, grid.count);
-        insert = insert.or(picked);
-        count = shown;
-        if picked.is_some() {
-            st.selected = picked;
+        let face = FaceQuery::new(&st.family, &st.style, &q).with_filter(&st.filter);
+        let grid = framework_grid(ui, &lang, &db, scope, face, GridOptions { max_height: 320.0, context_menu: true, pick_on_click: false });
+        let (picked, selected, shown) = (grid.picked, grid.selected, grid.count);
+        if let Some(selection) = selected {
+            st.selected = Some(selection);
         }
+        if let Some(pick) = &picked {
+            st.selected = Some(pick.clone());
+        }
+        if insert.is_none() {
+            insert = picked;
+        }
+        count = shown;
         if grid.context_requested {
             st.context = grid.context;
         }
@@ -182,12 +261,14 @@ fn show_contents(app: &mut DesignApp, ui: &mut egui::Ui) {
                 },
             );
         }
-        let info =
-            st.selected.map_or_else(|| crate::i18n::tr(&lang, "Click a glyph to see its name and code point").to_owned(), |c| glyph_label(&lang, c));
+        let info = st
+            .selected
+            .as_ref()
+            .map_or_else(|| crate::i18n::tr(&lang, "Click a glyph to see its name and code point").to_owned(), |pick| glyph_pick_label(&lang, pick));
         let info = Text::new(info).role(TypeRole::Caption).sizing(Sizing::FillWidth).show(ui);
         // A change of the selected glyph is announced.
         ui.ctx().accesskit_node_builder(info.id, |b| b.set_live(egui::accesskit::Live::Polite));
-        Text::new(crate::i18n::tr(&lang, "{count} glyphs — click to insert at the text cursor").replace("{count}", &shown.to_string()))
+        Text::new(crate::i18n::tr(&lang, "{count} glyphs — double-click to insert at the text cursor").replace("{count}", &shown.to_string()))
             .role(TypeRole::Caption)
             .shade(Shade::Muted)
             .sizing(Sizing::FillWidth)
@@ -196,11 +277,15 @@ fn show_contents(app: &mut DesignApp, ui: &mut egui::Ui) {
     let _ = count;
     // Room under the footer line, so the panel does not end at the window's edge.
     ui.add_space(8.0);
-    if let Some(c) = insert {
-        match app.run("text.insert", json!({"text": c.to_string(), "raw": true})) {
+    if let Some(pick) = insert {
+        let mut params = json!({"text": pick.ch.to_string(), "raw": true});
+        if let Some(feature) = &pick.feature {
+            params["features"] = json!([feature]);
+        }
+        match app.run("text.insert", params) {
             Ok(_) => {
-                st.recent.retain(|x| *x != c);
-                st.recent.insert(0, c);
+                st.recent.retain(|x| x != &pick);
+                st.recent.insert(0, pick);
                 st.recent.truncate(12);
             }
             Err(e) => app.status_error("Glyphs", e),
@@ -226,26 +311,144 @@ fn default_font(app: &mut DesignApp, st: &mut State) {
     }
 }
 
-/// What a grid shows: the characters, their columns, and the one texture they are drawn into.
+/// Capacity of the glyph category cache: recently shown faces kept in egui's temp data.
+const GLYPH_CATEGORY_CACHE_CAPACITY: usize = 4;
+
+/// A small least-recently-used cache of built glyph categories, most recently used first.
+#[derive(Clone, Default)]
+struct GlyphCategoryCache {
+    entries: Vec<((String, String, u32, u64), std::sync::Arc<Vec<GlyphCategory>>)>,
+}
+
+impl GlyphCategoryCache {
+    /// The categories cached for `key`, moved to the front when found.
+    fn get(&mut self, key: &(String, String, u32, u64)) -> Option<std::sync::Arc<Vec<GlyphCategory>>> {
+        let at = self.entries.iter().position(|(entry, _)| entry == key)?;
+        let entry = self.entries.remove(at);
+        let categories = entry.1.clone();
+        self.entries.insert(0, entry);
+        Some(categories)
+    }
+
+    /// Stores `categories` at the front for `key`, dropping the least recently used faces past capacity.
+    fn insert(&mut self, key: (String, String, u32, u64), categories: std::sync::Arc<Vec<GlyphCategory>>) {
+        if let Some(at) = self.entries.iter().position(|(entry, _)| entry == &key) {
+            self.entries.remove(at);
+        }
+        self.entries.insert(0, (key, categories));
+        self.entries.truncate(GLYPH_CATEGORY_CACHE_CAPACITY);
+    }
+}
+
+/// The categories of font `family` `style`, cached in egui's temp data until the face, scope or font reload epoch
+/// changes.
+fn glyph_categories(
+    ctx: &egui::Context,
+    db: &designcraft_fonts::ScopedFonts<'_>,
+    scope: u32,
+    family: &str,
+    style: &str,
+) -> std::sync::Arc<Vec<GlyphCategory>> {
+    let cache_id = egui::Id::unique("glyph_categories_cache");
+    let key = (family.to_owned(), style.to_owned(), scope, crate::font_watch::reloaded_epoch());
+    if let Some(categories) = ctx.data_mut(|d| d.get_temp_mut_or_default::<GlyphCategoryCache>(cache_id).get(&key)) {
+        return categories;
+    }
+    let categories = std::sync::Arc::new(build_categories(db, family, style));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<GlyphCategoryCache>(cache_id).insert(key, categories.clone());
+    });
+    categories
+}
+
+/// The cells of a category: entries whose feature is in `tags` (a subsequence of the master tag order), deduplicated
+/// by (character, glyph id), keeping the first entry in category tag order.
+fn category_cells(entries: &[designcraft_fonts::AlternateGlyph], tags: &[String]) -> Vec<GlyphCell> {
+    let rank = |tag: &str| tags.iter().position(|candidate| candidate == tag).unwrap_or(usize::MAX);
+    let mut kept: Vec<&designcraft_fonts::AlternateGlyph> = entries.iter().filter(|entry| tags.contains(&entry.feature)).collect();
+    kept.sort_by_key(|entry| (entry.ch, rank(&entry.feature)));
+    let mut seen = HashSet::new();
+    kept.into_iter()
+        .filter(|entry| seen.insert((entry.ch, entry.gid)))
+        .map(|entry| GlyphCell { ch: entry.ch, gid: entry.gid, feature: Some(entry.feature.clone()) })
+        .collect()
+}
+
+/// The categories a face offers: Entire Font first, then each category whose feature tags the face offers and that
+/// substitutes at least one character.
+fn build_categories(db: &designcraft_fonts::ScopedFonts<'_>, family: &str, style: &str) -> Vec<GlyphCategory> {
+    let face = db.face(family, style);
+    let mut categories = vec![GlyphCategory {
+        id: "entire".to_owned(),
+        label: "Entire Font",
+        cells: face.chars().into_iter().filter(|(ch, _)| !ch.is_control()).map(|(ch, gid)| GlyphCell { ch, gid, feature: None }).collect(),
+    }];
+    let offered = designcraft_fonts::font_features(&face).tags;
+    let mut master: Vec<String> = ["salt", "aalt", "swsh", "titl", "calt", "hist", "jalt"].map(str::to_owned).to_vec();
+    master.extend((1..=20).map(|n| format!("ss{n:02}")));
+    master.extend(["smcp", "c2sc", "onum", "lnum", "tnum", "pnum", "frac", "ordn", "sups", "subs"].map(str::to_owned));
+    let offered_master: Vec<String> = master.into_iter().filter(|tag| offered.contains(tag)).collect();
+    let entries = designcraft_fonts::alternate_glyphs(&face, &offered_master);
+    let stylistic: Vec<String> = (1..=20)
+        .filter_map(|n| {
+            let tag = format!("ss{n:02}");
+            offered.contains(&tag).then_some(tag)
+        })
+        .collect();
+    let mut alternates = ["salt", "aalt", "swsh", "titl", "calt", "hist", "jalt"].map(str::to_owned).to_vec();
+    alternates.extend(stylistic.iter().cloned());
+    let tag = |tag: &str| vec![tag.to_owned()];
+    let specs: [(&str, &'static str, Vec<String>); 16] = [
+        ("alternates", "Alternates", alternates),
+        ("stylisticAlternates", "Stylistic Alternates", tag("salt")),
+        ("accessAllAlternates", "Access All Alternates", tag("aalt")),
+        ("swashes", "Swashes", tag("swsh")),
+        ("titlingAlternates", "Titling Alternates", tag("titl")),
+        ("contextualAlternates", "Contextual Alternates", tag("calt")),
+        ("stylisticSets", "Stylistic Sets", stylistic),
+        ("smallCapitals", "Small Capitals", vec!["smcp".to_owned(), "c2sc".to_owned()]),
+        ("oldstyleFigures", "Oldstyle Figures", tag("onum")),
+        ("liningFigures", "Lining Figures", tag("lnum")),
+        ("tabularFigures", "Tabular Figures", tag("tnum")),
+        ("proportionalFigures", "Proportional Figures", tag("pnum")),
+        ("fractions", "Fractions", tag("frac")),
+        ("ordinals", "Ordinals", tag("ordn")),
+        ("superscript", "Superscript", tag("sups")),
+        ("subscript", "Subscript", tag("subs")),
+    ];
+    for (id, label, tags) in specs {
+        let cells = category_cells(&entries, &tags);
+        if cells.is_empty() {
+            continue;
+        }
+        categories.push(GlyphCategory { id: id.to_owned(), label, cells });
+    }
+    categories
+}
+
+/// What a grid shows: the cells, their columns, and the one texture they are drawn into.
 struct GridModel {
-    chars: Vec<char>,
+    cells: Vec<GlyphCell>,
     cols: u32,
     tex: egui::TextureHandle,
 }
 
-/// The characters of font `family` `style` matching `query`, in as many columns as fit `ui`, and their texture.
-fn grid_model(ui: &mut egui::Ui, db: &designcraft_fonts::ScopedFonts<'_>, scope: u32, family: &str, style: &str, query: &str) -> GridModel {
+/// The cells of font `family` `style` in category `filter` matching `query`, in as many columns as fit `ui`, and
+/// their texture.
+fn grid_model(
+    ui: &mut egui::Ui,
+    db: &designcraft_fonts::ScopedFonts<'_>,
+    scope: u32,
+    family: &str,
+    style: &str,
+    query: &str,
+    filter: &str,
+) -> GridModel {
     let t = Tokens::get(ui.ctx());
-    let face = db.face(family, style);
+    let categories = glyph_categories(ui.ctx(), db, scope, family, style);
+    let category = categories.iter().find(|category| category.id == filter).unwrap_or(&categories[0]);
     let q = query.trim();
     let code = q.strip_prefix("U+").or_else(|| q.strip_prefix("u+")).and_then(|h| u32::from_str_radix(h, 16).ok());
-    let mut chars: Vec<char> = face.chars().into_iter().map(|(c, _)| c).filter(|c| !c.is_control()).collect();
-    chars.sort();
-    chars.dedup();
-    if !q.is_empty() {
-        chars.retain(|c| Some(*c as u32) == code || q.contains(*c) || format!("{:04X}", *c as u32).contains(&q.to_ascii_uppercase()));
-    }
-    chars.truncate(MAX);
     // The scroll bar floats over the grid's right edge: leave it room.
     let scroll = &ui.spacing().scroll;
     let bar = scroll.bar_inner_margin + scroll.bar_width + scroll.bar_outer_margin;
@@ -255,91 +458,72 @@ fn grid_model(ui: &mut egui::Ui, db: &designcraft_fonts::ScopedFonts<'_>, scope:
     // The grid is one texture: no more rows than the GPU's largest texture holds (a narrow
     // panel of a large CJK font ran past it).
     let max_rows = (ui.ctx().input(|i| i.max_texture_side) as u32 / cell_px).max(1);
-    chars.truncate((max_rows * cols) as usize);
+    let limit = MAX.min((max_rows * cols) as usize);
+    let cells: Vec<GlyphCell> = category
+        .cells
+        .iter()
+        .filter(|cell| {
+            q.is_empty() || Some(cell.ch as u32) == code || q.contains(cell.ch) || format!("{:04X}", cell.ch as u32).contains(&q.to_ascii_uppercase())
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    let gids: Vec<u32> = cells.iter().map(|cell| cell.gid).collect();
     let ink = t.text_strong;
-    let key = egui::Id::unique(("glyph_grid", family, style, scope, q, cols, cell_px, ink.to_array()));
+    let key = egui::Id::unique((
+        "glyph_grid",
+        family,
+        style,
+        scope,
+        category.id.as_str(),
+        q,
+        cols,
+        cell_px,
+        ink.to_array(),
+        crate::font_watch::reloaded_epoch(),
+    ));
     let tex: egui::TextureHandle = match ui.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         Some(t) => t,
         None => {
-            let img = designcraft_render::glyphs::glyph_grid(db, family, style, &chars, cols, cell_px, ink.to_array());
+            let img = designcraft_render::glyphs::glyph_id_grid(db, family, style, &gids, cols, cell_px, ink.to_array());
             let ci = egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels);
             let h = crate::widgets::load_texture(ui.ctx(), "glyph_grid", ci, egui::TextureOptions::LINEAR);
             ui.data_mut(|d| d.insert_temp(key, h.clone()));
             h
         }
     };
-    GridModel { chars, cols, tex }
+    GridModel { cells, cols, tex }
 }
 
-/// The characters of font `family` `style` in a grid (those matching `query`, a character or
-/// U+code, when it isn't empty), at most `max_height` tall and scrolling: the character clicked,
-/// and how many are shown.
-pub fn grid(
-    ui: &mut egui::Ui,
-    language: &str,
-    db: &designcraft_fonts::ScopedFonts<'_>,
-    scope: u32,
-    face: FaceQuery<'_>,
-    max_height: f32,
-) -> (Option<char>, usize) {
-    let FaceQuery { family, style, query } = face;
-    let t = Tokens::get(ui.ctx());
-    let GridModel { chars, cols, tex } = grid_model(ui, db, scope, family, style, query);
-    let rows = (chars.len() as u32).div_ceil(cols);
-    let mut picked = None;
-    egui::ScrollArea::vertical().id_salt(("glyph_scroll", family, style)).max_height(max_height).show(ui, |ui| {
-        let size = vec2(cols as f32 * CELL, rows as f32 * CELL);
-        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-        ui.painter().rect_filled(r, 0.0, t.input);
-        ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-        for c in 1..cols {
-            let x = r.min.x + c as f32 * CELL;
-            ui.painter().line_segment([egui::pos2(x, r.min.y), egui::pos2(x, r.max.y)], egui::Stroke::new(1.0, t.border));
-        }
-        for row in 1..rows {
-            let y = r.min.y + row as f32 * CELL;
-            ui.painter().line_segment([egui::pos2(r.min.x, y), egui::pos2(r.max.x, y)], egui::Stroke::new(1.0, t.border));
-        }
-        let cell_at = |p: egui::Pos2| {
-            let (cx, cy) = (((p.x - r.min.x) / CELL) as u32, ((p.y - r.min.y) / CELL) as u32);
-            chars.get((cy * cols + cx.min(cols - 1)) as usize).copied()
-        };
-        if let Some(p) = resp.hover_pos()
-            && let Some(c) = cell_at(p)
-        {
-            let (cx, cy) = (((p.x - r.min.x) / CELL).floor(), ((p.y - r.min.y) / CELL).floor());
-            let cr = egui::Rect::from_min_size(r.min + vec2(cx * CELL, cy * CELL), vec2(CELL, CELL));
-            ui.painter().rect_stroke(cr, 0.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-            resp.clone().on_hover_text(glyph_label(language, c));
-        }
-        if resp.clicked()
-            && let Some(c) = resp.interact_pointer_pos().and_then(cell_at)
-        {
-            picked = Some(c);
-        }
-    });
-    (picked, chars.len())
-}
-
-/// The face a glyph grid shows and the characters it keeps: the family and style, and the query the search holds.
+/// The face a glyph grid shows and the glyphs it keeps: the family and style, the query the search holds, and the
+/// category filter.
 #[derive(Clone, Copy)]
 pub struct FaceQuery<'a> {
     family: &'a str,
     style: &'a str,
     query: &'a str,
+    filter: &'a str,
 }
 
 impl<'a> FaceQuery<'a> {
-    /// The characters of `family` `style` that match `query` (all of them when it is empty).
+    /// The characters of `family` `style` that match `query` (all of them when it is empty), in Entire Font.
     pub(crate) fn new(family: &'a str, style: &'a str, query: &'a str) -> Self {
-        FaceQuery { family, style, query }
+        FaceQuery { family, style, query, filter: "entire" }
+    }
+
+    /// The same face with the category `filter` (falling back to Entire Font when the face has no such category).
+    pub(crate) fn with_filter(mut self, filter: &'a str) -> Self {
+        self.filter = filter;
+        self
     }
 }
 
 /// What a framework glyph grid reports in a pass.
 pub(crate) struct GridPass {
-    /// The character clicked, or chosen with Enter or Space.
-    pub(crate) picked: Option<char>,
+    /// The glyph picked by double-click, Enter or Space, or an Access activation.
+    pub(crate) picked: Option<GlyphPick>,
+    /// The glyph selected by a single click, double-click, Enter, Space or an Access activation.
+    pub(crate) selected: Option<GlyphPick>,
     /// The character whose context menu was asked for: a secondary click on its cell, or Shift+F10 or the Menu key
     /// while its cell has the focus.
     pub(crate) context: Option<char>,
@@ -351,27 +535,39 @@ pub(crate) struct GridPass {
     pub(crate) response: Option<egui::Response>,
 }
 
-/// The same grid as a framework component in a framework scroll area, for the panels that show the framework. With
-/// `context_menu`, its cells take context-menu requests. Find/Change's glyph chooser uses it too.
+/// How a framework glyph grid behaves besides drawing its cells.
+#[derive(Clone, Copy)]
+pub(crate) struct GridOptions {
+    /// How tall the grid grows before it scrolls.
+    pub(crate) max_height: f32,
+    /// The cells take context-menu requests.
+    pub(crate) context_menu: bool,
+    /// A single click picks as well as selects (Find/Change's glyph chooser); otherwise a double-click, Enter, Space or
+    /// an Access activation picks.
+    pub(crate) pick_on_click: bool,
+}
+
+/// The same grid as a framework component in a framework scroll area, for the panels that show the framework.
 pub(crate) fn framework_grid(
     ui: &mut egui::Ui,
     language: &str,
     db: &designcraft_fonts::ScopedFonts<'_>,
     scope: u32,
     face: FaceQuery<'_>,
-    max_height: f32,
-    context_menu: bool,
+    options: GridOptions,
 ) -> GridPass {
+    let GridOptions { max_height, context_menu, pick_on_click } = options;
     use craft_ui_widgets::contract::{Props as _, Scroll, Show as _, ShowContainer as _};
     use craft_ui_widgets::layout_components::Stack;
 
-    let FaceQuery { family, style, query } = face;
-    let GridModel { chars, cols, tex } = grid_model(ui, db, scope, family, style, query);
-    let count = chars.len();
+    let FaceQuery { family, style, query, filter } = face;
+    let GridModel { cells, cols, tex } = grid_model(ui, db, scope, family, style, query, filter);
+    let count = cells.len();
     let height = ((count as u32).div_ceil(cols) as f32 * CELL).min(max_height);
-    let mut pass = GridPass { picked: None, context: None, context_requested: false, count, response: None };
+    let mut pass = GridPass { picked: None, selected: None, context: None, context_requested: false, count, response: None };
     Stack::new().id_salt(("glyph_scroll", family, style)).fill_width().scroll(Scroll::vertical()).room_height(height).show(ui, |ui, _| {
-        let mut grid = glyph_grid::GlyphGrid::new(crate::i18n::tr(language, "Glyphs").to_owned(), language, chars.clone(), cols, tex.clone());
+        let mut grid = glyph_grid::GlyphGrid::new(crate::i18n::tr(language, "Glyphs").to_owned(), language, cells.clone(), cols, tex.clone());
+        grid = grid.pick_on_click(pick_on_click);
         if context_menu {
             grid = grid.with_context_menu();
         }
@@ -379,7 +575,12 @@ pub(crate) fn framework_grid(
         if let Some(c) = out.hovered {
             out.response.clone().on_hover_text(glyph_label(language, c));
         }
-        pass.picked = pass.picked.or(out.picked);
+        if pass.picked.is_none() {
+            pass.picked = out.picked;
+        }
+        if pass.selected.is_none() {
+            pass.selected = out.selected;
+        }
         pass.context = pass.context.or(out.context);
         pass.context_requested |= out.context_requested;
         pass.response = Some(out.response);
@@ -387,12 +588,13 @@ pub(crate) fn framework_grid(
     pass
 }
 
-/// The glyph grid as a framework component: the characters of a face in one texture with cell borders and a hovered
-/// cell outlined. The cells are one Tab stop; the arrows, Home and End move the focus over them, and a click, Enter or
-/// Space picks the cell's character. A grid with a context menu also reports the cell it was asked for.
+/// The glyph grid as a framework component: the cells of a face in one texture with cell borders and a hovered
+/// cell outlined. The cells are one Tab stop; the arrows, Home and End move the focus over them. A click selects a
+/// cell; a double-click, Enter or Space picks its glyph. A grid with a context menu also reports the cell it was
+/// asked for.
 pub(crate) mod glyph_grid {
-    use super::CELL;
-    use craft_behavior::{Metrics, NavShape, PartRef, Roving, Sense};
+    use super::{CELL, GlyphCell, GlyphPick};
+    use craft_behavior::{Metrics, NavShape, PartRef, PressPhase, Roving, Sense};
     use craft_ui_widgets::contract::{Access, Common, Component, Cx, Input, MeasureCx, Name, NoValue, Outcome, PaintUi, PartsCx, Props as _, Role};
     use craft_ui_widgets::runtime::access::GridPlace;
     use craft_ui_widgets::runtime::env::Label;
@@ -423,12 +625,13 @@ pub(crate) mod glyph_grid {
         }
     }
 
-    /// What the grid reports: its response, the character picked in this pass and the one whose context menu was
-    /// asked for.
+    /// What the grid reports: its response, the glyph selected and picked in this pass, and the character whose
+    /// context menu was asked for.
     #[derive(Debug)]
     pub(crate) struct GlyphGridOutput {
         pub(crate) response: egui::Response,
-        pub(crate) picked: Option<char>,
+        pub(crate) picked: Option<GlyphPick>,
+        pub(crate) selected: Option<GlyphPick>,
         pub(crate) context: Option<char>,
         /// Whether a context menu was asked for in this pass, over a cell or not.
         pub(crate) context_requested: bool,
@@ -444,7 +647,7 @@ pub(crate) mod glyph_grid {
         }
     }
 
-    /// The characters of a face in a grid of `cols` columns, drawn from `texture`.
+    /// The cells of a face in a grid of `cols` columns, drawn from `texture`.
     #[derive(craft_ui_widgets::contract::Component, craft_ui_widgets::contract::Props)]
     #[component(content_painter)]
     pub(crate) struct GlyphGrid {
@@ -452,24 +655,28 @@ pub(crate) mod glyph_grid {
         common: Common,
         /// The interface language the cells are named in.
         language: String,
-        chars: Vec<char>,
+        cells: Vec<GlyphCell>,
         cols: u32,
         texture: egui::TextureHandle,
         context_menu: bool,
-        picked: Option<char>,
+        pick_on_click: bool,
+        selected: Option<GlyphPick>,
+        picked: Option<GlyphPick>,
         context: Option<char>,
     }
 
     impl GlyphGrid {
-        /// A grid named `label` over `chars` in `cols` columns, its cells named in `language`.
-        pub(crate) fn new(label: impl Into<Label>, language: &str, chars: Vec<char>, cols: u32, texture: egui::TextureHandle) -> Self {
+        /// A grid named `label` over `cells` in `cols` columns, its cells named in `language`.
+        pub(crate) fn new(label: impl Into<Label>, language: &str, cells: Vec<GlyphCell>, cols: u32, texture: egui::TextureHandle) -> Self {
             GlyphGrid {
                 common: Common::new(),
                 language: language.to_owned(),
-                chars,
+                cells,
                 cols: cols.max(1),
                 texture,
                 context_menu: false,
+                pick_on_click: false,
+                selected: None,
                 picked: None,
                 context: None,
             }
@@ -482,8 +689,15 @@ pub(crate) mod glyph_grid {
             self
         }
 
+        /// Whether a single click picks a cell's glyph as well as selecting it; off, a double-click, Enter, Space or an
+        /// Access activation picks it.
+        pub(crate) fn pick_on_click(mut self, on: bool) -> Self {
+            self.pick_on_click = on;
+            self
+        }
+
         fn rows(&self) -> u32 {
-            (self.chars.len() as u32).div_ceil(self.cols)
+            (self.cells.len() as u32).div_ceil(self.cols)
         }
 
         /// The rect of the cell at `at` in a grid at `rect`.
@@ -492,13 +706,17 @@ pub(crate) mod glyph_grid {
             Rect::from_min_size(rect.min + vec2((at % cols) as f32 * CELL, (at / cols) as f32 * CELL), vec2(CELL, CELL))
         }
 
-        /// The character at the point `p` of a grid at `rect`.
-        fn cell_at(&self, rect: Rect, p: egui::Pos2) -> Option<char> {
+        /// The index of the cell at the point `p` of a grid at `rect`.
+        fn cell_at(&self, rect: Rect, p: egui::Pos2) -> Option<usize> {
             if !rect.contains(p) {
                 return None;
             }
             let (cx, cy) = (((p.x - rect.min.x) / CELL) as u32, ((p.y - rect.min.y) / CELL) as u32);
-            self.chars.get((cy * self.cols + cx.min(self.cols - 1)) as usize).copied()
+            if cx >= self.cols {
+                return None;
+            }
+            let at = (cy * self.cols + cx) as usize;
+            (at < self.cells.len()).then_some(at)
         }
     }
 
@@ -522,21 +740,45 @@ pub(crate) mod glyph_grid {
         }
 
         fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
-            for at in 0..self.chars.len() {
+            for at in 0..self.cells.len() {
                 cx.part(cell(at), self.cell_rect(rect, at)).sense(Sense::CLICK | Sense::FOCUS).focusable();
             }
             cx.roving(Roving::new(NavShape::wrapped_grid(self.cols as usize)));
         }
 
-        /// A click, Enter or Space on a cell picks its character; a context request on a cell names it.
+        /// A click on a cell selects its glyph; with `pick_on_click` a click also picks it (only the first click of a
+        /// double-click picks). A double-click, Enter, Space or an Access activation picks it too; a context request on
+        /// a cell names its character.
         fn update(&mut self, cx: &mut Cx<'_, Self>) {
-            for at in 0..self.chars.len() {
+            use craft_ui_widgets::contract::Pointer as _;
+            use craft_ui_widgets::runtime::commands::FireSource;
+            for at in 0..self.cells.len() {
                 let part = cell(at);
-                if cx.part_activated(part).is_some() {
-                    self.picked = Some(self.chars[at]);
+                let press = cx.part(part).press;
+                let double = press.double_pressed();
+                let activation = cx.part_activated(part);
+                let clicks = match press.phase {
+                    PressPhase::Release { start, .. } => start.clicks,
+                    _ => 0,
+                };
+                let pick = if self.pick_on_click {
+                    match activation {
+                        Some(FireSource::Key | FireSource::Access) => true,
+                        Some(FireSource::Pointer) => !double && clicks <= 1,
+                        _ => false,
+                    }
+                } else {
+                    double || matches!(activation, Some(FireSource::Key | FireSource::Access))
+                };
+                if pick {
+                    let pick = GlyphPick { ch: self.cells[at].ch, feature: self.cells[at].feature.clone() };
+                    self.picked = Some(pick.clone());
+                    self.selected = Some(pick);
+                } else if matches!(activation, Some(FireSource::Pointer)) {
+                    self.selected = Some(GlyphPick { ch: self.cells[at].ch, feature: self.cells[at].feature.clone() });
                 }
                 if self.context_menu && cx.part_context_menu(part).is_some() {
-                    self.context = Some(self.chars[at]);
+                    self.context = Some(self.cells[at].ch);
                 }
             }
         }
@@ -545,9 +787,10 @@ pub(crate) mod glyph_grid {
         fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
             let cols = self.cols as usize;
             access.grid(GridPlace::grid(self.rows() as usize, cols));
-            for (at, &c) in self.chars.iter().enumerate() {
+            for (at, item) in self.cells.iter().enumerate() {
                 let node = access.node(cell(at), Role::GRID_CELL);
-                node.name = Name::Text(super::glyph_label(&self.language, c));
+                let pick = GlyphPick { ch: item.ch, feature: item.feature.clone() };
+                node.name = Name::Text(super::glyph_pick_label(&self.language, &pick));
                 node.grid = GridPlace::cell(at / cols, at % cols);
             }
         }
@@ -569,22 +812,28 @@ pub(crate) mod glyph_grid {
                 p.line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], stroke);
             }
             if let Some(pos) = cx.ctx.input(|i| i.pointer.hover_pos())
-                && self.cell_at(r, pos).is_some()
+                && let Some(at) = self.cell_at(r, pos)
             {
-                let (cx_, cy_) = (((pos.x - r.min.x) / CELL).floor(), ((pos.y - r.min.y) / CELL).floor());
-                let cell = Rect::from_min_size(r.min + vec2(cx_ * CELL, cy_ * CELL), vec2(CELL, CELL));
+                let cell = self.cell_rect(r, at);
                 p.rect_stroke(cell, 0.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
             }
         }
 
         fn finish(mut self, cx: Cx<'_, Self>) -> GlyphGridOutput {
-            let hovered = cx.ctx.input(|i| i.pointer.hover_pos()).and_then(|p| self.cell_at(cx.rect, p));
+            let hovered = cx.ctx.input(|i| i.pointer.hover_pos()).and_then(|p| self.cell_at(cx.rect, p)).map(|at| self.cells[at].ch);
             // A secondary click that reaches the grid rather than a cell asks for the hovered cell's menu.
             let context_requested = self.context_menu && (self.context.is_some() || cx.context_requested());
             if context_requested && self.context.is_none() {
                 self.context = hovered;
             }
-            GlyphGridOutput { response: cx.response.clone(), picked: self.picked, context: self.context, context_requested, hovered }
+            GlyphGridOutput {
+                response: cx.response.clone(),
+                picked: self.picked,
+                selected: self.selected,
+                context: self.context,
+                context_requested,
+                hovered,
+            }
         }
     }
 }
@@ -635,6 +884,91 @@ mod tests {
             assert!(grid.right() <= panel.right() - bar + 0.5, "{width}: the grid {grid:?} runs under the scroll bar of {panel:?}");
             assert!(grid.right() > panel.right() - bar - CELL, "{width}: no column is left out ({grid:?})");
         }
+    }
+
+    fn entry(ch: char, gid: u32, feature: &str) -> designcraft_fonts::AlternateGlyph {
+        designcraft_fonts::AlternateGlyph { ch, gid, feature: feature.to_owned() }
+    }
+
+    fn tags(names: &[&str]) -> Vec<String> {
+        names.iter().map(|tag| (*tag).to_owned()).collect()
+    }
+
+    fn cached(id: &str) -> std::sync::Arc<Vec<GlyphCategory>> {
+        std::sync::Arc::new(vec![GlyphCategory { id: id.to_owned(), label: "Category", cells: Vec::new() }])
+    }
+
+    #[test]
+    fn category_cells_keeps_multiple_alternates_filtered_to_the_category_tags() {
+        let entries = [entry('a', 10, "salt"), entry('a', 11, "aalt"), entry('a', 12, "swsh"), entry('b', 20, "salt")];
+        let both = category_cells(&entries, &tags(&["salt", "aalt"]));
+        assert_eq!(
+            both,
+            vec![
+                GlyphCell { ch: 'a', gid: 10, feature: Some("salt".to_owned()) },
+                GlyphCell { ch: 'a', gid: 11, feature: Some("aalt".to_owned()) },
+                GlyphCell { ch: 'b', gid: 20, feature: Some("salt".to_owned()) },
+            ],
+            "both tags keep their alternate for 'a' in tag order; swsh is filtered out"
+        );
+        let salt = category_cells(&entries, &tags(&["salt"]));
+        assert_eq!(
+            salt,
+            vec![GlyphCell { ch: 'a', gid: 10, feature: Some("salt".to_owned()) }, GlyphCell { ch: 'b', gid: 20, feature: Some("salt".to_owned()) },],
+            "a single-tag category keeps only its tag"
+        );
+        let aalt = category_cells(&entries, &tags(&["aalt"]));
+        assert_eq!(aalt, vec![GlyphCell { ch: 'a', gid: 11, feature: Some("aalt".to_owned()) }], "aalt keeps its own alternate");
+    }
+
+    #[test]
+    fn category_cells_dedups_glyphs_keeping_the_first_tag_in_category_order() {
+        let entries = [entry('a', 10, "aalt"), entry('a', 10, "salt")];
+        assert_eq!(
+            category_cells(&entries, &tags(&["salt", "aalt"])),
+            vec![GlyphCell { ch: 'a', gid: 10, feature: Some("salt".to_owned()) }],
+            "the same glyph from two tags keeps the first tag in category order"
+        );
+    }
+
+    #[test]
+    fn category_cells_keeps_a_shared_glyph_in_each_category_that_names_its_tag() {
+        let entries = [entry('a', 10, "salt"), entry('a', 10, "aalt")];
+        assert_eq!(
+            category_cells(&entries, &tags(&["salt"])),
+            vec![GlyphCell { ch: 'a', gid: 10, feature: Some("salt".to_owned()) }],
+            "Stylistic Alternates keeps the glyph even when Access All Alternates shares it"
+        );
+        assert_eq!(
+            category_cells(&entries, &tags(&["aalt"])),
+            vec![GlyphCell { ch: 'a', gid: 10, feature: Some("aalt".to_owned()) }],
+            "Access All Alternates keeps its own cell for the same glyph"
+        );
+    }
+
+    #[test]
+    fn glyph_category_cache_is_a_four_face_lru_keyed_by_epoch() {
+        let mut cache = GlyphCategoryCache::default();
+        let key = |family: u32, epoch: u64| (format!("family{family}"), "Regular".to_owned(), 7, epoch);
+        for family in 0..5 {
+            cache.insert(key(family, 1), cached(&format!("face{family}")));
+        }
+        assert_eq!(cache.entries.len(), 4, "the cache keeps at most four faces");
+        assert!(cache.entries.iter().all(|((family, _, _, _), _)| family != "family0"), "the oldest face is evicted");
+        assert_eq!(cache.entries[0].0.0, "family4", "the newest face is at the front");
+        let hit = cache.get(&key(2, 1)).expect("a cached face is a hit");
+        assert_eq!(hit[0].id, "face2");
+        assert_eq!(cache.entries[0].0.0, "family2", "a hit moves the face to the front");
+        assert!(cache.get(&key(2, 2)).is_none(), "a different epoch is a miss");
+        assert!(cache.get(&key(0, 1)).is_none(), "an evicted face is a miss");
+        let old = cache.entries.iter().find(|(entry, _)| entry == &key(3, 1)).expect("family3 is cached").1.clone();
+        let replacement = cached("face3-replaced");
+        cache.insert(key(3, 1), replacement.clone());
+        assert_eq!(cache.entries.len(), 4, "replacing an existing key keeps the cache size");
+        assert_eq!(cache.entries[0].0, key(3, 1), "the replaced key moves to the front");
+        assert!(std::sync::Arc::ptr_eq(&cache.entries[0].1, &replacement), "the new categories replace the Arc");
+        assert!(!std::sync::Arc::ptr_eq(&old, &replacement), "the old categories are no longer cached");
+        assert!(cache.entries.iter().any(|(entry, _)| entry == &key(2, 1)), "other faces stay cached");
     }
 }
 
@@ -691,7 +1025,7 @@ mod framework_actions_tests {
             "Recently Used",
             "Insert",
             "Search: character or U+code",
-            "{count} glyphs — click to insert at the text cursor",
+            "{count} glyphs — double-click to insert at the text cursor",
         ];
         let mut covered = std::collections::BTreeSet::new();
         for key in keys {
@@ -721,7 +1055,7 @@ mod framework_actions_tests {
         app.install_framework(&ctx);
         app.raw_input_hook(&ctx, &mut egui::RawInput::default());
         let mut locale_fonts_ready = false;
-        let mut h = Harness::builder().with_context(ctx).with_size(vec2(900.0, 600.0)).build_ui_state(
+        let mut h = Harness::builder().with_context(ctx).with_size(vec2(900.0, 600.0)).with_step_dt(1.0 / 60.0).build_ui_state(
             move |ui, rig: &mut Rig| {
                 if !locale_fonts_ready {
                     locale_fonts_ready = true;
@@ -825,41 +1159,66 @@ mod framework_actions_tests {
         steps(h, 2);
         assert_eq!(panel_state(h).query, text, "query filters live before Enter/blur");
     }
-    fn recent_label(h: &Harness<'_, Rig>, c: char) -> String {
-        recent_name(&h.state().app.ui.language, c)
+    fn recent_pick(c: char) -> GlyphPick {
+        GlyphPick { ch: c, feature: None }
     }
-    fn recent_at(h: &Harness<'_, Rig>, c: char) -> egui::Pos2 {
-        let name = recent_label(h, c);
+    fn recent_chars(h: &Harness<'_, Rig>) -> Vec<char> {
+        panel_state(h).recent.iter().map(|pick| pick.ch).collect()
+    }
+    fn recent_label_of(h: &Harness<'_, Rig>, pick: &GlyphPick) -> String {
+        recent_name(&h.state().app.ui.language, pick)
+    }
+    fn recent_label(h: &Harness<'_, Rig>, c: char) -> String {
+        recent_label_of(h, &recent_pick(c))
+    }
+    fn recent_at_pick(h: &Harness<'_, Rig>, pick: &GlyphPick) -> egui::Pos2 {
+        let name = recent_label_of(h, pick);
         let _ = component(h, "Button", &name);
         h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().as_deref() == Some(name.as_str())).rect().center()
     }
-    fn recent_click(h: &mut Harness<'_, Rig>, c: char) {
-        let pos = recent_at(h, c);
+    fn recent_at(h: &Harness<'_, Rig>, c: char) -> egui::Pos2 {
+        recent_at_pick(h, &recent_pick(c))
+    }
+    fn recent_click_pick(h: &mut Harness<'_, Rig>, pick: &GlyphPick) {
+        let pos = recent_at_pick(h, pick);
         click_at(h, pos);
+    }
+    fn recent_click(h: &mut Harness<'_, Rig>, c: char) {
+        recent_click_pick(h, &recent_pick(c));
     }
     fn recent_key(h: &mut Harness<'_, Rig>, c: char, activation: Key) {
         let name = recent_label(h, c);
         tab_to(h, egui::accesskit::Role::Button, Some(&name));
         key(h, activation);
     }
-    fn grid_chars(h: &Harness<'_, Rig>, cols: usize) -> Vec<char> {
+    fn grid_cells(h: &Harness<'_, Rig>, cols: usize) -> Vec<GlyphCell> {
         let st = panel_state(h);
         let fonts = super::super::fonts(&h.state().app);
-        let face = fonts.face(&st.family, &st.style);
+        let scope = super::super::font_scope(&h.state().app);
+        let categories = glyph_categories(&h.ctx, &fonts, scope, &st.family, &st.style);
+        let category = categories.iter().find(|category| category.id == st.filter).unwrap_or(&categories[0]);
         let q = st.query.trim();
         let code = q.strip_prefix("U+").or_else(|| q.strip_prefix("u+")).and_then(|s| u32::from_str_radix(s, 16).ok());
         // The unchanged renderer's actual FontDb ordering, including its literal/hex union.
-        let mut chars: Vec<_> = face.chars().into_iter().map(|(c, _)| c).filter(|c| !c.is_control()).collect();
-        chars.sort();
-        chars.dedup();
-        if !q.is_empty() {
-            chars.retain(|c| Some(u32::from(*c)) == code || q.contains(*c) || format!("{:04X}", u32::from(*c)).contains(&q.to_ascii_uppercase()));
-        }
-        chars.truncate(MAX);
+        let mut cells: Vec<_> = category
+            .cells
+            .iter()
+            .filter(|cell| {
+                q.is_empty()
+                    || Some(u32::from(cell.ch)) == code
+                    || q.contains(cell.ch)
+                    || format!("{:04X}", u32::from(cell.ch)).contains(&q.to_ascii_uppercase())
+            })
+            .cloned()
+            .collect();
+        cells.truncate(MAX);
         let cell_px = (CELL * h.ctx.pixels_per_point()).round().max(1.0) as usize;
         let rows = (h.ctx.input(|i| i.max_texture_side) / cell_px).max(1);
-        chars.truncate(rows * cols);
-        chars
+        cells.truncate(rows * cols);
+        cells
+    }
+    fn grid_chars(h: &Harness<'_, Rig>, cols: usize) -> Vec<char> {
+        grid_cells(h, cols).into_iter().map(|cell| cell.ch).collect()
     }
     fn grid_mesh(h: &Harness<'_, Rig>) -> (Rect, Rect) {
         let found: Vec<_> = h
@@ -876,7 +1235,7 @@ mod framework_actions_tests {
         assert_eq!(found.len(), 1, "actual parent must paint its one glyph atlas, not a test-created surface");
         found[0]
     }
-    fn grid_pick_current(h: &mut Harness<'_, Rig>, c: char) {
+    fn grid_cell_pos(h: &Harness<'_, Rig>, c: char) -> egui::Pos2 {
         let (rect, clip) = grid_mesh(h);
         let cols = (rect.width() / CELL).round() as usize;
         assert!(cols > 0);
@@ -885,14 +1244,43 @@ mod framework_actions_tests {
         let at = chars.iter().position(|&value| value == c).expect("real selected face/query contains the requested glyph");
         let pos = rect.min + vec2((at % cols) as f32 * CELL + CELL * 0.5, (at / cols) as f32 * CELL + CELL * 0.5);
         assert!(clip.contains(pos), "stimulus must hit a visible cell of the real texture: {pos:?}, {rect:?}, {clip:?}");
+        pos
+    }
+    fn grid_pick_current(h: &mut Harness<'_, Rig>, c: char) {
+        let pos = grid_cell_pos(h, c);
+        // The second press of two rapid clicks is the grid's double-click: it picks the glyph.
         click_at(h, pos);
+        click_at(h, pos);
+    }
+    fn show_labels(h: &mut Harness<'_, Rig>) -> Vec<String> {
+        let name = label(h, "Show");
+        tab_to(h, egui::accesskit::Role::ComboBox, Some(&name));
+        key(h, Key::Space);
+        assert!(h.query_by(|n| n.role() == egui::accesskit::Role::ListBox).is_some(), "the Show chooser opens its list");
+        let labels: Vec<String> =
+            h.query_all_by(|n| n.role() == egui::accesskit::Role::ListBoxOption).filter_map(|n| n.accesskit_node().label()).collect();
+        key(h, Key::Escape);
+        assert!(h.query_by(|n| n.role() == egui::accesskit::Role::ListBox).is_none());
+        labels
+    }
+    fn show_choose(h: &mut Harness<'_, Rig>, index: usize) {
+        let name = label(h, "Show");
+        tab_to(h, egui::accesskit::Role::ComboBox, Some(&name));
+        key(h, Key::Space);
+        assert!(h.query_by(|n| n.role() == egui::accesskit::Role::ListBox).is_some(), "the Show chooser opens its list");
+        key(h, Key::Home);
+        for _ in 0..index {
+            key(h, Key::ArrowDown);
+        }
+        key(h, Key::Enter);
+        assert!(h.query_by(|n| n.role() == egui::accesskit::Role::ListBox).is_none());
     }
     fn grid_pick(h: &mut Harness<'_, Rig>, c: char) {
         query(h, &format!("U+{:04X}", u32::from(c)));
         grid_pick_current(h, c);
     }
     fn count(h: &Harness<'_, Rig>, expected: usize) {
-        let text = label(h, "{count} glyphs — click to insert at the text cursor").replace("{count}", &expected.to_string());
+        let text = label(h, "{count} glyphs — double-click to insert at the text cursor").replace("{count}", &expected.to_string());
         assert!(
             h.query_by(|n| n.role() == egui::accesskit::Role::Label && n.value().as_deref() == Some(text.as_str())).is_some(),
             "expected complete count footer: {text}"
@@ -1098,12 +1486,12 @@ mod framework_actions_tests {
         let start = h.state().app.session.journal.len();
         grid_pick(&mut h, 'é');
         assert_eq!(calls(&h, start), [raw('é')]);
-        assert_eq!(panel_state(&h).recent, ['é']);
+        assert_eq!(recent_chars(&h), ['é']);
         assert_eq!(story(&mut h, &sid), "éfirst row\nsecond row");
         assert_eq!(undo_len(&h), history + 1);
         undo(&mut h);
         assert!(Arc::ptr_eq(&h.state().app.session.active().unwrap().doc, &before));
-        assert_eq!(panel_state(&h).recent, ['é'], "document Undo must not pretend to undo the panel MRU");
+        assert_eq!(recent_chars(&h), ['é'], "document Undo must not pretend to undo the panel MRU");
         for activation in [None, Some(Key::Space), Some(Key::Enter)] {
             select(&mut h, &sid, 0, 5);
             let before = h.state().app.session.active().unwrap().doc.clone();
@@ -1165,12 +1553,12 @@ mod framework_actions_tests {
         }
         assert_eq!(calls(&h, start), ('A'..='M').map(raw).collect::<Vec<_>>());
         let expected: Vec<_> = ('B'..='M').rev().collect();
-        assert_eq!(panel_state(&h).recent, expected);
+        assert_eq!(recent_chars(&h), expected);
         recent_key(&mut h, 'D', Key::Space);
         let mut reordered = expected.clone();
         reordered.retain(|&c| c != 'D');
         reordered.insert(0, 'D');
-        assert_eq!(panel_state(&h).recent, reordered);
+        assert_eq!(recent_chars(&h), reordered);
         assert_eq!(calls(&h, start).len(), 14);
         h.state_mut().app.run("selection.set", json!({"ids":[]})).unwrap();
         steps(&mut h, 2);
@@ -1181,14 +1569,14 @@ mod framework_actions_tests {
         recent_click(&mut h, 'B');
         assert!(calls(&h, start).is_empty(), "real refusal is not a successful journal insertion");
         assert!(h.state().app.ui.status.contains("insertion point"));
-        assert_eq!(panel_state(&h).recent, reordered);
+        assert_eq!(recent_chars(&h), reordered);
         assert_eq!(story(&mut h, &sid), text);
         assert_eq!(undo_len(&h), history);
         assert!(Arc::ptr_eq(&h.state().app.session.active().unwrap().doc, &before));
         select(&mut h, &sid, 0, 0);
         recent_click(&mut h, 'B');
         assert_eq!(calls(&h, start), [raw('B')]);
-        assert_eq!(panel_state(&h).recent[0], 'B');
+        assert_eq!(panel_state(&h).recent[0], recent_pick('B'));
     }
 
     #[test]
@@ -1198,7 +1586,7 @@ mod framework_actions_tests {
             let table = if transition == "cell" { Some(app.run("table.insert", json!({"rows":1,"cols":2})).unwrap()["table"].clone()) } else { None };
             let mut h = harness(app);
             grid_pick(&mut h, 'A');
-            assert_eq!(panel_state(&h).recent, ['A']);
+            assert_eq!(recent_chars(&h), ['A']);
             let pos = recent_at(&h, 'A');
             pointer(&mut h, pos, true);
             match transition {
@@ -1232,7 +1620,7 @@ mod framework_actions_tests {
             steps(&mut h, 3);
             assert!(calls(&h, start).is_empty(), "held action cancelled across {transition}");
             assert_eq!(undo_len(&h), history);
-            assert_eq!(panel_state(&h).recent, ['A']);
+            assert_eq!(recent_chars(&h), ['A']);
             assert_eq!(panel_state(&h).query, saved_query, "target fencing must not reset persistent browser state");
             assert!(Arc::ptr_eq(&h.state().app.session.active().unwrap().doc, &before));
             assert!(Arc::ptr_eq(&h.state().app.session.documents()[0].doc, &original));
@@ -1259,7 +1647,7 @@ mod framework_actions_tests {
         let mut h = harness(app);
         grid_pick(&mut h, 'A');
         grid_pick(&mut h, 'B');
-        assert_eq!(panel_state(&h).recent, ['B', 'A']);
+        assert_eq!(recent_chars(&h), ['B', 'A']);
         let old_name = recent_label(&h, 'B');
         let old_owner = component(&h, "Button", &old_name).id;
         let pos = recent_at(&h, 'B');
@@ -1269,7 +1657,7 @@ mod framework_actions_tests {
         // No fixture writes its recent vector or forges a second primary-pointer press.
         recent_key(&mut h, 'A', Key::Space);
         assert_eq!(calls(&h, start), [raw('A')], "establish the real reassignment stimulus before testing the held release");
-        assert_eq!(panel_state(&h).recent, ['A', 'B']);
+        assert_eq!(recent_chars(&h), ['A', 'B']);
         let before = h.state().app.session.active().unwrap().doc.clone();
         let text = story(&mut h, &sid);
         let history = undo_len(&h);
@@ -1480,6 +1868,265 @@ mod framework_actions_tests {
             assert!(calls(&h, start).is_empty());
             assert!(Arc::ptr_eq(&h.state().app.session.active().unwrap().doc, &before));
         }
+    }
+
+    #[test]
+    fn installed_grid_click_selects_and_double_click_inserts_once() {
+        let (app, sid, other) = text_app();
+        let mut h = harness(app);
+        query(&mut h, "U+0041");
+        let before = h.state().app.session.active().unwrap().doc.clone();
+        let history = undo_len(&h);
+        let start = h.state().app.session.journal.len();
+        let first = story(&mut h, &sid);
+        let second = story(&mut h, &other);
+        let pos = grid_cell_pos(&h, 'A');
+        click_at(&mut h, pos);
+        assert!(calls(&h, start).is_empty(), "a single click only selects a glyph");
+        assert_eq!(story(&mut h, &sid), first);
+        assert_eq!(story(&mut h, &other), second);
+        assert_eq!(undo_len(&h), history);
+        assert!(Arc::ptr_eq(&h.state().app.session.active().unwrap().doc, &before));
+        let st = panel_state(&h);
+        assert_eq!(st.selected, Some(GlyphPick { ch: 'A', feature: None }));
+        let info = glyph_label(&h.state().app.ui.language, 'A');
+        assert!(
+            h.query_by(|n| n.role() == egui::accesskit::Role::Label && n.value().as_deref() == Some(info.as_str())).is_some(),
+            "the selected glyph's name and code point show in the info line: {info}"
+        );
+        // Separate the click run past the multi-click window so the next two clicks are a double click, not a triple.
+        steps(&mut h, 24);
+        click_at(&mut h, pos);
+        click_at(&mut h, pos);
+        assert_eq!(calls(&h, start), [raw('A')], "a double-click inserts the glyph once");
+        assert_eq!(story(&mut h, &sid), "Afirst row\nsecond row");
+        assert_eq!(story(&mut h, &other), second);
+        assert_eq!(undo_len(&h), history + 1);
+    }
+
+    #[test]
+    fn installed_inter_regular_show_filters_alternates_and_inserts_with_feature() {
+        let (mut app, sid, _) = text_app();
+        app.run("type.char", json!({"attrs": {"fontFamily": "Inter", "fontStyle": "Regular"}})).unwrap();
+        let mut h = harness(app);
+        assert_eq!(panel_state(&h).family, "Inter");
+        assert_eq!(panel_state(&h).style, "Regular");
+        assert_eq!(panel_state(&h).filter, "entire");
+        let (rect, _) = grid_mesh(&h);
+        let cols = (rect.width() / CELL).round() as usize;
+        let entire = grid_cells(&h, cols);
+        assert!(!entire.is_empty());
+        let fonts = super::super::fonts(&h.state().app);
+        let scope = super::super::font_scope(&h.state().app);
+        let categories = glyph_categories(&h.ctx, &fonts, scope, "Inter", "Regular");
+        let ids: Vec<&str> = categories.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains(&"entire") && ids.contains(&"alternates"), "Inter offers Entire Font and Alternates: {ids:?}");
+        let alternates = categories.iter().position(|c| c.id == "alternates").expect("Inter offers alternates");
+        let expected_labels: Vec<String> = categories.iter().map(|c| label(&h, c.label)).collect();
+        let options = show_labels(&mut h);
+        assert_eq!(options, expected_labels, "the Show chooser offers the face's categories");
+        assert!(options.contains(&label(&h, "Entire Font")));
+        assert!(options.contains(&label(&h, "Alternates")));
+        assert!(options.len() > 2, "Inter offers more than Entire Font and Alternates: {options:?}");
+        show_choose(&mut h, alternates);
+        assert_eq!(panel_state(&h).filter, "alternates");
+        let cells = grid_cells(&h, cols);
+        assert!(!cells.is_empty());
+        assert!(cells.len() < entire.len(), "the Alternates category is a subset of the font's characters: {} vs {}", cells.len(), entire.len());
+        assert!(cells.iter().all(|cell| cell.feature.is_some()), "every Alternates cell names its feature: {cells:?}");
+        let target = cells[0].clone();
+        let tag = target.feature.clone().unwrap();
+        let expected_name = glyph_pick_label(&h.state().app.ui.language, &GlyphPick { ch: target.ch, feature: Some(tag.clone()) });
+        assert!(
+            h.query_all_by(|n| n.role() == egui::accesskit::Role::GridCell && n.label().as_deref() == Some(expected_name.as_str())).next().is_some(),
+            "the alternate cell's accessible name names its feature: {expected_name}"
+        );
+        let start = h.state().app.session.journal.len();
+        let history = undo_len(&h);
+        grid_pick_current(&mut h, target.ch);
+        assert_eq!(
+            calls(&h, start),
+            [("text.insert".to_owned(), json!({"text": target.ch.to_string(), "raw": true, "features": [tag.clone()]}))],
+            "the picked alternate inserts with its feature"
+        );
+        assert_eq!(undo_len(&h), history + 1);
+        select(&mut h, &sid, 0, 1);
+        let attrs = h.state_mut().app.run("type.selectionAttrs", json!({})).unwrap();
+        let applied = attrs["chars"]["otfFeatures"].as_array().cloned().unwrap_or_default();
+        assert!(applied.contains(&json!(tag)), "the inserted character's OpenType features contain {tag}: {attrs}");
+        show_choose(&mut h, 0);
+        assert_eq!(panel_state(&h).filter, "entire");
+        assert_eq!(grid_chars(&h, cols), entire.iter().map(|cell| cell.ch).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn installed_inter_regular_alternate_recent_reinserts_with_feature() {
+        let (mut app, _, other) = text_app();
+        app.run("type.char", json!({"attrs": {"fontFamily": "Inter", "fontStyle": "Regular"}})).unwrap();
+        let mut h = harness(app);
+        let fonts = super::super::fonts(&h.state().app);
+        let scope = super::super::font_scope(&h.state().app);
+        let categories = glyph_categories(&h.ctx, &fonts, scope, "Inter", "Regular");
+        let alternates = categories.iter().position(|c| c.id == "alternates").expect("Inter offers alternates");
+        show_choose(&mut h, alternates);
+        assert_eq!(panel_state(&h).filter, "alternates");
+        let (rect, _) = grid_mesh(&h);
+        let cols = (rect.width() / CELL).round() as usize;
+        let target = grid_cells(&h, cols).into_iter().next().expect("the Alternates category shows cells");
+        let tag = target.feature.clone().expect("every Alternates cell names its feature");
+        let pick = GlyphPick { ch: target.ch, feature: Some(tag.clone()) };
+        let start = h.state().app.session.journal.len();
+        grid_pick_current(&mut h, target.ch);
+        let inserted = ("text.insert".to_owned(), json!({"text": target.ch.to_string(), "raw": true, "features": [tag.clone()]}));
+        assert_eq!(calls(&h, start), std::slice::from_ref(&inserted), "the picked alternate inserts with its feature");
+        assert_eq!(panel_state(&h).recent.first(), Some(&pick), "Recently Used keeps the alternate's feature");
+        let label_text = recent_label_of(&h, &pick);
+        assert!(label_text.contains(&tag), "the Recent button names the feature: {label_text}");
+        select(&mut h, &other, 2, 2);
+        let start = h.state().app.session.journal.len();
+        recent_click_pick(&mut h, &pick);
+        assert_eq!(calls(&h, start), [inserted], "the Recent button re-inserts the alternate with the same feature");
+        assert_eq!(story(&mut h, &other), format!("ot{}her story", target.ch));
+    }
+
+    #[test]
+    fn installed_font_without_alternates_offers_only_entire_font() {
+        let family = "Glyphs No Alternates Fixture";
+        let bytes = designcraft_fonts::testing::font_with(family, &['A', 'B', 'C']).expect("bundled Source Sans 3 builds a synthetic face");
+        let bytes = designcraft_fonts::testing::without_table(&bytes, *b"GSUB").expect("font tables support removing GSUB");
+        assert!(designcraft_fonts::FontDb::global().add_font(bytes) > 0, "the synthetic no-alternates face registers");
+        let db = designcraft_fonts::FontDb::global();
+        let face = db.face(family, "Regular");
+        assert_eq!(face.family, family);
+        let tags: Vec<String> = designcraft_fonts::font_features(&face).tags.into_iter().collect();
+        assert!(designcraft_fonts::alternate_glyphs(&face, &tags).is_empty(), "the synthetic face has no single-character alternates: {tags:?}");
+        let (mut app, _, _) = text_app();
+        app.run("type.char", json!({"attrs": {"fontFamily": family, "fontStyle": "Regular"}})).unwrap();
+        let mut h = harness(app);
+        assert_eq!(panel_state(&h).family, family);
+        assert_eq!(panel_state(&h).style, "Regular");
+        let fonts = super::super::fonts(&h.state().app);
+        let scope = super::super::font_scope(&h.state().app);
+        let categories = glyph_categories(&h.ctx, &fonts, scope, family, "Regular");
+        assert_eq!(categories.len(), 1, "only Entire Font is offered: {:?}", categories.iter().map(|c| c.id.as_str()).collect::<Vec<_>>());
+        assert_eq!(categories[0].id, "entire");
+        assert_eq!(show_labels(&mut h), [label(&h, "Entire Font")], "the Show chooser offers only Entire Font");
+    }
+}
+
+#[cfg(test)]
+mod pick_on_click_tests {
+    use super::glyph_grid::GlyphGrid;
+    use super::{CELL, GlyphCell, GlyphPick};
+    use crate::DesignApp;
+    use craft_ui_widgets::contract::{Props as _, Show as _};
+    use egui::{Event, Modifiers, PointerButton, Rect, vec2};
+    use egui_kittest::Harness;
+    use serde_json::json;
+
+    struct Rig {
+        app: DesignApp,
+        cells: Vec<GlyphCell>,
+        texture: egui::TextureHandle,
+        cols: u32,
+        pick_on_click: bool,
+        picks: Vec<GlyphPick>,
+        selected: Option<GlyphPick>,
+        grid_rect: Rect,
+    }
+
+    fn harness(pick_on_click: bool) -> Harness<'static, Rig> {
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "");
+        app.install_framework(&ctx);
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        let texture = ctx.load_texture("glyph_grid", egui::ColorImage::filled([2, 2], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        let cells = vec![
+            GlyphCell { ch: 'A', gid: 1, feature: None },
+            GlyphCell { ch: 'B', gid: 2, feature: Some("salt".to_owned()) },
+            GlyphCell { ch: 'C', gid: 3, feature: None },
+        ];
+        let rig = Rig { app, cells, texture, cols: 2, pick_on_click, picks: Vec::new(), selected: None, grid_rect: Rect::NOTHING };
+        let mut h = Harness::builder().with_context(ctx).with_size(vec2(300.0, 200.0)).with_step_dt(1.0 / 60.0).with_max_steps(100).build_ui_state(
+            |ui, rig: &mut Rig| {
+                let grid =
+                    GlyphGrid::new("Glyphs".to_owned(), "en", rig.cells.clone(), rig.cols, rig.texture.clone()).pick_on_click(rig.pick_on_click);
+                let out = grid.id_salt("glyph_grid").show(ui);
+                rig.grid_rect = out.response.rect;
+                if let Some(pick) = out.picked {
+                    rig.picks.push(pick);
+                }
+                if let Some(selected) = out.selected {
+                    rig.selected = Some(selected);
+                }
+            },
+            rig,
+        );
+        h.input_mut().max_texture_side = Some(8192);
+        steps(&mut h, 3);
+        h
+    }
+
+    fn steps(h: &mut Harness<'_, Rig>, count: usize) {
+        for _ in 0..count {
+            let mut raw = std::mem::take(h.input_mut());
+            let ctx = h.ctx.clone();
+            h.state_mut().app.raw_input_hook(&ctx, &mut raw);
+            *h.input_mut() = raw;
+            h.step();
+        }
+    }
+    fn event(h: &mut Harness<'_, Rig>, event: Event) {
+        h.input_mut().events.push(event);
+        steps(h, 1);
+    }
+    fn pointer(h: &mut Harness<'_, Rig>, pos: egui::Pos2, pressed: bool) {
+        event(h, Event::PointerMoved(pos));
+        event(h, Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    fn click_at(h: &mut Harness<'_, Rig>, pos: egui::Pos2) {
+        pointer(h, pos, true);
+        pointer(h, pos, false);
+        steps(h, 2);
+    }
+    fn cell_center(h: &Harness<'_, Rig>, at: usize) -> egui::Pos2 {
+        let rig = h.state();
+        let cols = rig.cols as usize;
+        rig.grid_rect.min + vec2((at % cols) as f32 * CELL + CELL * 0.5, (at / cols) as f32 * CELL + CELL * 0.5)
+    }
+    fn alternate() -> GlyphPick {
+        GlyphPick { ch: 'B', feature: Some("salt".to_owned()) }
+    }
+
+    #[test]
+    fn pick_on_click_single_click_picks_the_alternate_once() {
+        let mut h = harness(true);
+        let at = cell_center(&h, 1);
+        click_at(&mut h, at);
+        assert_eq!(h.state().picks, [alternate()], "a single click picks the cell's glyph with its feature");
+        assert_eq!(h.state().selected, Some(alternate()));
+    }
+
+    #[test]
+    fn pick_on_click_double_click_picks_once() {
+        let mut h = harness(true);
+        let at = cell_center(&h, 1);
+        click_at(&mut h, at);
+        assert_eq!(h.state().picks, [alternate()], "the first click picks");
+        click_at(&mut h, at);
+        steps(&mut h, 2);
+        assert_eq!(h.state().picks, [alternate()], "the second press and release of a double click do not pick again");
+    }
+
+    #[test]
+    fn select_on_click_keeps_single_click_to_select_only() {
+        let mut h = harness(false);
+        let at = cell_center(&h, 1);
+        click_at(&mut h, at);
+        assert!(h.state().picks.is_empty(), "the Glyphs panel selects on a single click without picking");
+        assert_eq!(h.state().selected, Some(alternate()));
     }
 }
 

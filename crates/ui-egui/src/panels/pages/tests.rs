@@ -1217,6 +1217,154 @@ mod framework_path {
         assert_eq!(crate::canvas::current_page(h.state()), Some(1));
     }
 
+    /// A paste targets the page selected in the Pages panel, not the spread in view (#348).
+    #[test]
+    fn paste_in_place_targets_the_page_selected_in_the_pages_panel() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        let id = designcraft_doc::ItemId(id);
+        let doc = document(&h);
+        let source = doc.item(id).unwrap().bounds();
+        let source_spread = doc.spread(doc.find(id).unwrap().spread).unwrap().bounds();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id.0]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        assert_eq!(crate::canvas::current_page(h.state()), Some(0), "the view starts on Page 1");
+
+        click(&mut h, "Page 3");
+        assert!(selected(&h, "Page 3"));
+        assert_eq!(crate::canvas::current_page(h.state()), Some(0), "a click selects without moving the view");
+        assert_eq!(crate::panels::pages::paste_target_page(h.state()), Some(2));
+
+        crate::menus::activate(h.state_mut(), "edit.pasteInPlace", &serde_json::Value::Null);
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items.clone();
+        assert_eq!(pasted.len(), 1, "the copied frame pasted");
+        let pasted = pasted[0];
+        assert_ne!(pasted, id);
+        assert_eq!(doc.page_of_item(pasted), Some(2), "pasted on the selected page, not the page in view");
+        let loc = doc.find(pasted).unwrap();
+        assert_eq!(loc.spread, designcraft_doc::SpreadRef::Doc(2), "spread of Page 3, not spread 0");
+        let target = doc.spread(loc.spread).unwrap().bounds();
+        let got = doc.item(pasted).unwrap().bounds();
+        assert!((got.x0 - target.x0 - (source.x0 - source_spread.x0)).abs() < 1e-9, "same place relative to the spread");
+        assert!((got.y0 - target.y0 - (source.y0 - source_spread.y0)).abs() < 1e-9, "same height in the spread");
+        assert!((got.width() - source.width()).abs() < 1e-9 && (got.height() - source.height()).abs() < 1e-9, "same size");
+    }
+
+    /// With facing pages, a paste targets the selected page's spread (Page 3 is on spread 1).
+    #[test]
+    fn paste_in_place_targets_the_selected_page_s_spread_with_facing_pages() {
+        let mut h = open(app_with(4, true), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        let id = designcraft_doc::ItemId(id);
+        let doc = document(&h);
+        let source = doc.item(id).unwrap().bounds();
+        let source_page = doc.page(doc.page_of_item(id).unwrap()).unwrap().bounds();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id.0]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        click(&mut h, "Page 3");
+        assert_eq!(crate::panels::pages::paste_target_page(h.state()), Some(2));
+        crate::menus::activate(h.state_mut(), "edit.pasteInPlace", &serde_json::Value::Null);
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.page_of_item(pasted), Some(2), "Page 3 with facing pages");
+        let loc = doc.find(pasted).unwrap();
+        assert_eq!(loc.spread, designcraft_doc::SpreadRef::Doc(1), "Page 3's facing spread");
+        let target_page = doc.page(2).unwrap().bounds();
+        let got = doc.item(pasted).unwrap().bounds();
+        assert!((got.x0 - target_page.x0 - (source.x0 - source_page.x0)).abs() < 1e-9, "same place relative to the page");
+        assert!((got.y0 - target_page.y0 - (source.y0 - source_page.y0)).abs() < 1e-9, "same height in the page");
+    }
+
+    /// A multi-page selection pastes on its anchor page (the last clicked page), as documented.
+    #[test]
+    fn paste_in_place_targets_the_anchor_of_a_multi_page_selection() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        click(&mut h, "Page 2");
+        click_mods(&mut h, "Page 4", Modifiers::COMMAND);
+        assert_eq!(explicit_selection(h.state(), &document(&h)), Some(vec![1, 3]));
+        assert_eq!(crate::panels::pages::paste_target_page(h.state()), Some(3), "the anchor page");
+        crate::menus::activate(h.state_mut(), "edit.pasteInPlace", &serde_json::Value::Null);
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.page_of_item(pasted), Some(3), "Page 4");
+        assert_eq!(doc.find(pasted).unwrap().spread, designcraft_doc::SpreadRef::Doc(3));
+    }
+
+    /// An explicit `spread` parameter is never overridden by the Pages panel selection.
+    #[test]
+    fn explicit_spread_wins_over_the_pages_panel_selection() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        click(&mut h, "Page 4");
+        assert!(selected(&h, "Page 4"));
+        h.state_mut().run("edit.pasteInPlace", json!({"spread": 0})).unwrap();
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.find(pasted).unwrap().spread, designcraft_doc::SpreadRef::Doc(0));
+        assert_eq!(doc.page_of_item(pasted), Some(0));
+    }
+
+    /// `spread: null` is the same as no spread: the Pages panel selection still targets the paste.
+    #[test]
+    fn null_spread_uses_the_pages_panel_selection() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        click(&mut h, "Page 3");
+        assert!(selected(&h, "Page 3"));
+        h.state_mut().run("edit.pasteInPlace", json!({"spread": null})).unwrap();
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.find(pasted).unwrap().spread, designcraft_doc::SpreadRef::Doc(2));
+        assert_eq!(doc.page_of_item(pasted), Some(2), "Page 3's spread");
+    }
+
+    /// Without a Pages panel selection, paste still targets the spread in view.
+    #[test]
+    fn paste_without_a_pages_selection_targets_the_spread_in_view() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        double_click(&mut h, "Page 4");
+        assert_eq!(crate::canvas::current_page(h.state()), Some(3), "the view moved to Page 4");
+        click_mods(&mut h, "Page 4", Modifiers::COMMAND);
+        assert_eq!(explicit_selection(h.state(), &document(&h)), Some(Vec::new()), "no page selected");
+        crate::menus::activate(h.state_mut(), "edit.pasteInPlace", &serde_json::Value::Null);
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.page_of_item(pasted), Some(3), "pasted on the page in view, not spread 0");
+    }
+
+    /// While editing parents, a Pages panel selection does not redirect paste to a document page.
+    #[test]
+    fn paste_while_editing_parents_ignores_the_pages_selection() {
+        let mut h = open(app_with(4, false), vec2(300.0, 760.0));
+        let id = h.state_mut().run("frame.create", json!({"rect": [72, 100, 240, 180]})).unwrap()["id"].as_u64().unwrap();
+        h.state_mut().session.execute("selection.set", &json!({"ids": [id]})).unwrap();
+        crate::menus::activate(h.state_mut(), "edit.copy", &serde_json::Value::Null);
+        h.state_mut().run("layout.parents.edit", json!({"on": true})).unwrap();
+        steps(&mut h, 3);
+        click(&mut h, "Page 3");
+        assert!(selected(&h, "Page 3"), "the Pages panel selected Page 3");
+        assert_eq!(explicit_selection(h.state(), &document(&h)), Some(vec![2]));
+        assert_eq!(crate::panels::pages::paste_target_page(h.state()), None, "parents editing ignores the page selection");
+        assert!(h.state().session.active().unwrap().editing_parents);
+        let fallback = crate::canvas::current_spread(h.state()).unwrap();
+        assert_ne!(fallback, designcraft_doc::SpreadRef::Doc(2));
+        crate::menus::activate(h.state_mut(), "edit.pasteInPlace", &serde_json::Value::Null);
+        let doc = document(&h);
+        let pasted = h.state().session.active().unwrap().selection.items[0];
+        assert_eq!(doc.find(pasted).unwrap().spread, fallback, "pasted on the view's spread, not Page 3");
+    }
+
     /// Shift+click selects a range, Cmd/Ctrl+click toggles pages, and both the page context menu and footer trash act
     /// on the selected pages in one undo step.
     #[test]
